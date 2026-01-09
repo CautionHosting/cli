@@ -15,6 +15,53 @@ make build
 make install
 ```
 
+### Reproduce a Release
+
+Verify the distributed binary matches the source by rebuilding deterministically:
+
+```bash
+make reproduce
+```
+
+## Releases
+
+### Build a new release
+
+```bash
+make release VERSION=0.1.0-alpha.1
+make sign
+git add dist/ && git commit -m "Release 0.1.0-alpha.1"
+git tag v0.1.0-alpha.1
+```
+
+This generates:
+- `out/caution-linux-x86_64` — binary
+- `out/source.tar.gz` — source tarball
+- `out/source.zip` — source zip
+- `dist/release.env` — build metadata
+- `dist/manifest.txt` — SHA256 checksums
+- `dist/manifest.<fingerprint>.asc` — GPG signature
+
+Upload `out/*` and `dist/*.asc` to the Codeberg release.
+
+### Verify signatures
+
+```bash
+make verify
+```
+
+### Co-sign a release
+
+Other maintainers can independently verify and add their signature:
+
+```bash
+make reproduce   # rebuild and verify checksums match
+make sign        # add your signature
+git add dist/manifest.*.asc && git commit -m "Co-sign 0.1.0-alpha.1"
+```
+
+You may then upload your signature to the corresponding [release](https://codeberg.org/caution/cli/releases)
+
 ## Configuration
 
 | Environment Variable | Default | Description |
@@ -36,7 +83,3 @@ caution -u http://localhost:8000 login
 
 This proves the enclave is running exactly the code you expect.
 
-## Related Projects
-
-- [Caution Platform](https://codeberg.org/caution/platform) — Self-hosted deployment platform
-- [EnclaveOS](https://codeberg.org/caution/enclaveos) — Minimal OS for AWS Nitro Enclaves
