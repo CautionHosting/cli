@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2025 Caution SEZC
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "caution"
+path = "src/bin/caution.rs"
+
+[dependencies]
+# Was workspace = true, now explicit versions
+anyhow = "1.0"
+reqwest = { version = "0.12", features = ["json", "cookies"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+tokio = { version = "1.41", features = ["full"] }
+tempfile = "3.8"
+
+# TODO: pin this
+# Internal dependencies (from platform repo)
+enclave-builder = { git = "https://codeberg.org/caution/platform.git", branch = "main" }
+
+# CLI-specific dependencies
+clap = { version = "4.5", features = ["derive", "env"] }
+serde_cbor = "0.11"
+authenticator = { version = "0.4", features = ["crypto_openssl"], default-features = false }
+dirs = "5.0"
+uuid = { version = "1.0", features = ["v4"] }
+rand = "0.8"
+url = "2.5"
+chrono = "0.4"
+rpassword = "7.3"
+
+# Attestation verification
+bootproof-sdk = { git = "https://git.distrust.co/public/bootproof.git" }
+coset = "0.3"
+x509-parser = "0.16"
+ring = "0.17"
+webpki = "0.22"
+pem = "3.0"
+
+# Archive handling
+flate2 = "1.0"
+tar = "0.4"
