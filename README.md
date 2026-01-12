@@ -8,6 +8,10 @@ Command-line interface for [Caution](https://caution.co) — deploy and verify r
 
 ## Installation
 
+### Install Script
+
+curl -fsSL https://codeberg.org/caution/cli/raw/branch/main/install.sh | sh
+
 ### From Source
 
 ```bash
@@ -28,10 +32,10 @@ make reproduce
 ### Build a new release
 
 ```bash
-make release VERSION=0.1.0-alpha.1
+make release VERSION=0.1.0-alpha
 make sign
-git add dist/ && git commit -m "Release 0.1.0-alpha.1"
-git tag v0.1.0-alpha.1
+git add dist/ && git commit -m "release 0.1.0-alpha"
+git tag v0.1.0-alpha
 ```
 
 This generates:
