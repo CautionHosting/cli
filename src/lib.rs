@@ -126,7 +126,7 @@ enum Commands {
     #[command(about = "Register a new account")]
     Register {
         #[arg(long)]
-        beta_code: String,
+        alpha_code: String,
     },
     #[command(about = "Login to your Caution account")]
     Login,
@@ -310,8 +310,6 @@ struct RegisterBeginResponse {
 
 #[derive(Deserialize)]
 struct RegisterFinishResponse {
-    status: String,
-    credential_id: String,
     session_id: String,
     expires_at: String,
 }
@@ -352,11 +350,7 @@ struct PublicKeyCredentialRequestOptions {
 
 #[derive(Deserialize, Clone)]
 struct AllowCredential {
-    #[serde(rename = "type")]
-    cred_type: String,
     id: String,
-    #[serde(default)]
-    transports: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,8 +369,6 @@ struct UserInfo {
 
 #[derive(Deserialize)]
 struct PubKeyCredParam {
-    #[serde(rename = "type")]
-    type_: String,
     alg: i32,
 }
 
@@ -384,7 +376,6 @@ struct PubKeyCredParam {
 struct LoginFinishResponse {
     session_id: String,
     expires_at: String,
-    credential_id: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -819,14 +810,7 @@ build: docker build -t app .
         ])
     }
 
-    fn git_url_to_archive_url(&self, git_url: &str, commit: &str) -> Result<String> {
-        self.git_url_to_archive_urls(git_url, commit)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No archive URLs generated"))
-    }
-
-    async fn register(&self, beta_code: &str) -> Result<()> {
+    async fn register(&self, alpha_code: &str) -> Result<()> {
         log_verbose(self.verbose, "Starting FIDO2 registration...");
         log_verbose(self.verbose, &format!("Target URL: {}", self.base_url));
 
@@ -835,10 +819,10 @@ build: docker build -t app .
             .cookie_provider(std::sync::Arc::new(cookie_store))
             .build()?;
 
-        log_verbose(self.verbose, "Sending registration begin request with beta code...");
+        log_verbose(self.verbose, "Sending registration begin request with alpha code...");
         let response = client
             .post(format!("{}/auth/register/begin", self.base_url))
-            .json(&serde_json::json!({ "beta_code": beta_code }))
+            .json(&serde_json::json!({ "alpha_code": alpha_code }))
             .send()
             .await
             .context("Failed to send registration begin request")?;
@@ -879,7 +863,6 @@ build: docker build -t app .
             let finish_resp: RegisterFinishResponse = response.json().await?;
 
             println!("\nFIDO2 registration successful!");
-            println!("Credential ID: {}", finish_resp.credential_id);
             println!("\nYou are now logged in:");
             println!("Session ID: {}", finish_resp.session_id);
             println!("Expires: {}", finish_resp.expires_at);
@@ -890,9 +873,9 @@ build: docker build -t app .
             )?;
 
             println!("\n=======================================================");
-            println!("BETA ACCESS GRANTED");
+            println!("ALPHA ACCESS GRANTED");
             println!("=======================================================");
-            println!("\nYou're registered as a beta user. You can now:");
+            println!("\nYou're registered as an alpha user. You can now:");
             println!("  • Create apps with 'caution init'");
             println!("  • Deploy with 'git push caution main'");
             println!("\nDashboard: {}/dashboard?session={}", self.frontend_url(), finish_resp.session_id);
@@ -1361,20 +1344,9 @@ build: docker build -t app .
                     .decode(&cred.id)
                     .ok()
                     .map(|id_bytes| {
-                        let transports: Vec<Transport> = cred.transports
-                            .iter()
-                            .filter_map(|t| match t.as_str() {
-                                "usb" => Some(Transport::USB),
-                                "nfc" => Some(Transport::NFC),
-                                "ble" => Some(Transport::BLE),
-                                "internal" => Some(Transport::Internal),
-                                _ => None,
-                            })
-                            .collect();
-
                         PublicKeyCredentialDescriptor {
                             id: id_bytes,
-                            transports: transports,
+                            transports: vec![Transport::USB],
                         }
                     })
             })
@@ -1467,11 +1439,6 @@ build: docker build -t app .
                 log_verbose(self.verbose, "Got assertion result");
                 let sign_result = result.context("Assertion failed")?;
 
-                let credential_id = hex::encode(&sign_result.assertion.credentials
-                    .as_ref()
-                    .context("No credential in assertion")?
-                    .id);
-
                 let client_data_json = serde_json::json!({
                     "type": "webauthn.get",
                     "challenge": opts.challenge,
@@ -1502,7 +1469,6 @@ build: docker build -t app .
                 log_verbose(self.verbose, &serde_json::to_string_pretty(&response_json)?);
 
                 return Ok(AssertionResult {
-                    credential_id,
                     response_json: serde_json::to_vec(&response_json)?,
                 });
             }
@@ -1640,26 +1606,6 @@ build: docker build -t app .
             Ok(app)
         } else {
             bail!("Failed to get app: {}", response.status())
-        }
-    }
-
-    async fn fetch_app_by_name(&self, resource_name: &str) -> Result<App> {
-        let config = self.ensure_authenticated().await?;
-
-        let response = self.client
-            .get(format!("{}/api/resources", self.base_url))
-            .header("X-Session-ID", config.session_id)
-            .send()
-            .await?;
-
-        if response.status().is_success() {
-            let apps: Vec<App> = response.json().await?;
-
-            apps.into_iter()
-                .find(|app| app.resource_name.as_deref() == Some(resource_name))
-                .ok_or_else(|| anyhow::anyhow!("App '{}' not found. It may have been deleted.\nTo redeploy, run: git push caution <branch>\nTo re-initialize, run: caution init", resource_name))
-        } else {
-            bail!("Failed to list apps: {}", response.status())
         }
     }
 
@@ -2904,7 +2850,7 @@ build: docker build -t app .
                         .context("Failed to checkout commit")?;
 
                     if checkout_output.status.success() {
-                        let extract_dir = temp_dir.into_path().join("repo");
+                        let extract_dir = temp_dir.keep().join("repo");
                         log_verbose(self.verbose, &format!("Git clone successful: {}", extract_dir.display()));
                         return Ok(extract_dir);
                     } else {
@@ -2924,7 +2870,7 @@ build: docker build -t app .
                             .context("Failed to checkout commit after unshallow")?;
 
                         if checkout_retry.status.success() {
-                            let extract_dir = temp_dir.into_path().join("repo");
+                            let extract_dir = temp_dir.keep().join("repo");
                             log_verbose(self.verbose, &format!("Git clone successful after unshallow: {}", extract_dir.display()));
                             return Ok(extract_dir);
                         }
@@ -2979,7 +2925,7 @@ build: docker build -t app .
                 bail!("Git checkout failed: {}", stderr);
             }
 
-            let extract_dir = temp_dir.into_path().join("repo");
+            let extract_dir = temp_dir.keep().join("repo");
             log_verbose(self.verbose, &format!("Git clone successful: {}", extract_dir.display()));
             return Ok(extract_dir);
         }
@@ -3558,7 +3504,6 @@ build: docker build -t app .
 }
 
 struct AssertionResult {
-    credential_id: String,
     response_json: Vec<u8>,
 }
 
@@ -3589,8 +3534,8 @@ pub async fn run() -> Result<()> {
     log_verbose(cli.verbose, "API client ready");
 
     match cli.command {
-        Commands::Register { beta_code } => {
-            client.register(&beta_code).await?;
+        Commands::Register { alpha_code } => {
+            client.register(&alpha_code).await?;
         }
         Commands::Login => {
             client.login().await?;

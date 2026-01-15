@@ -26,8 +26,6 @@ pub struct AttestationPcrs {
     pub pcr0: String,
     pub pcr1: String,
     pub pcr2: String,
-    pub pcr3: Option<String>,
-    pub pcr4: Option<String>,
     pub nonce: Vec<u8>,
 }
 
@@ -338,8 +336,6 @@ fn extract_pcrs(payload: &[u8]) -> Result<AttestationPcrs> {
     let mut pcr0 = None;
     let mut pcr1 = None;
     let mut pcr2 = None;
-    let mut pcr3 = None;
-    let mut pcr4 = None;
 
     for (key, value) in pcrs_map {
         let pcr_num = match key {
@@ -356,8 +352,6 @@ fn extract_pcrs(payload: &[u8]) -> Result<AttestationPcrs> {
             0 => pcr0 = Some(pcr_hex),
             1 => pcr1 = Some(pcr_hex),
             2 => pcr2 = Some(pcr_hex),
-            3 => pcr3 = Some(pcr_hex),
-            4 => pcr4 = Some(pcr_hex),
             _ => {}
         }
     }
@@ -366,8 +360,6 @@ fn extract_pcrs(payload: &[u8]) -> Result<AttestationPcrs> {
         pcr0: pcr0.context("PCR0 not found in attestation document")?,
         pcr1: pcr1.context("PCR1 not found in attestation document")?,
         pcr2: pcr2.context("PCR2 not found in attestation document")?,
-        pcr3,
-        pcr4,
         nonce: Vec::new(),
     })
 }

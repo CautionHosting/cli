@@ -86,17 +86,6 @@ impl Drop for Loader {
     }
 }
 
-/// Helper function to run a closure with a loader
-pub fn with_loader<F, T>(message: &str, style: LoaderStyle, f: F) -> T
-where
-    F: FnOnce() -> T,
-{
-    let mut loader = Loader::new(message, style);
-    let result = f();
-    loader.stop();
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
