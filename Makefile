@@ -23,7 +23,7 @@ export
 
 OUT_DIR := out
 BINARY := caution-linux-x86_64
-GPG := qubes-gpg-client-wrapper
+GPG ?= gpg
 
 .DEFAULT_GOAL := build
 .PHONY: build clean release sign verify tag reproduce install
