@@ -64,10 +64,10 @@ $(OUT_DIR)/release.env: $(shell git ls-files) | $(OUT_DIR)
 	echo 'GIT_TIMESTAMP=$(GIT_TIMESTAMP)' >> $(OUT_DIR)/release.env
 
 $(OUT_DIR)/source.tar.gz: | $(OUT_DIR)
-	git archive --format=tar.gz --prefix=caution-$(VERSION)/ -o $@ HEAD
+	git archive --format=tar.gz --prefix=caution-$(VERSION)/ -o $@ $(GIT_REF)
 
 $(OUT_DIR)/source.zip: | $(OUT_DIR)
-	git archive --format=zip --prefix=caution-$(VERSION)/ -o $@ HEAD
+	git archive --format=zip --prefix=caution-$(VERSION)/ -o $@ $(GIT_REF)
 
 $(OUT_DIR)/manifest.txt: $(OUT_DIR)/$(BINARY) $(OUT_DIR)/release.env $(OUT_DIR)/source.tar.gz $(OUT_DIR)/source.zip | $(OUT_DIR)
 	openssl sha256 -r \
