@@ -132,10 +132,27 @@ enum Commands {
     Login,
     #[command(about = "Initialize a new deployment in the current directory")]
     Init {
-        #[arg(long, help = "Generate Procfile with managed on-premises deployment fields for AWS")]
+        #[arg(long, help = "Set up managed on-premises deployment")]
         managed_on_prem: bool,
-        #[arg(long, help = "Path to JSON config file from managed on-prem setup script")]
+        #[arg(long, help = "Cloud platform for managed on-prem deployment", default_value = "aws")]
+        platform: String,
+        #[arg(long, help = "App name for managed on-prem deployment")]
+        name: Option<String>,
+        #[arg(long, help = "AWS region for managed on-prem deployment (default: us-west-2)")]
+        region: Option<String>,
+        #[arg(long, help = "Use local provisioner image (skip docker pull)")]
+        local: bool,
+        #[arg(long, hide = true, help = "Path to JSON config file (deprecated, use --managed-on-prem)")]
         config: Option<PathBuf>,
+    },
+    #[command(about = "Tear down a managed on-premises deployment")]
+    Teardown {
+        #[arg(long, help = "Tear down managed on-premises infrastructure")]
+        managed_on_prem: bool,
+        #[arg(long, help = "Cloud platform (default: aws)", default_value = "aws")]
+        platform: String,
+        #[arg(short, long, help = "Skip confirmation prompt")]
+        force: bool,
     },
     #[command(about = "Verify enclave attestation. By default, fetches manifest from the remote enclave and reproduces the build.")]
     Verify {
@@ -1761,7 +1778,12 @@ build: docker build -t app .
         }
     }
 
-    async fn init(&self, managed_on_prem: bool, config_path: Option<PathBuf>) -> Result<()> {
+    async fn init(&self, managed_on_prem: bool, name: Option<String>, region: Option<String>, local: bool, config_path: Option<PathBuf>) -> Result<()> {
+        // If --managed-on-prem without --config, use the new interactive flow
+        if managed_on_prem && config_path.is_none() {
+            return self.init_managed_on_prem_interactive(name, region, local).await;
+        }
+
         println!("Initializing new deployment...");
 
         log_verbose(self.verbose, "Checking git repository...");
@@ -1999,6 +2021,558 @@ build: docker build -t app .
         println!("  git push caution main");
         println!("\nAfter pushing, check your app status:");
         println!("  caution apps list");
+
+        Ok(())
+    }
+
+    /// Detect AWS credentials from environment or ~/.aws/credentials
+    /// Returns (access_key, secret_key, region, session_token)
+    fn detect_aws_credentials() -> Option<(String, String, Option<String>, Option<String>)> {
+        // First check environment variables
+        if let (Ok(key), Ok(secret)) = (
+            std::env::var("AWS_ACCESS_KEY_ID"),
+            std::env::var("AWS_SECRET_ACCESS_KEY"),
+        ) {
+            let region = std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .ok();
+            let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
+            return Some((key, secret, region, session_token));
+        }
+
+        // Determine which profile to use
+        let profile = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".to_string());
+
+        // Fall back to ~/.aws/credentials and ~/.aws/config
+        let home = dirs::home_dir()?;
+        let creds_path = home.join(".aws").join("credentials");
+        let config_path = home.join(".aws").join("config");
+
+        // Parse credentials file for the selected profile
+        let (access_key, secret_key, session_token) = if let Ok(creds_content) = fs::read_to_string(&creds_path) {
+            Self::parse_aws_credentials_file(&creds_content, &profile)
+        } else {
+            (None, None, None)
+        };
+
+        // Parse config file for region (and potentially credentials for SSO profiles)
+        let region = if let Ok(config_content) = fs::read_to_string(&config_path) {
+            Self::parse_aws_config_region(&config_content, &profile)
+        } else {
+            None
+        };
+
+        match (access_key, secret_key) {
+            (Some(k), Some(s)) => Some((k, s, region, session_token)),
+            _ => None,
+        }
+    }
+
+    fn parse_aws_credentials_file(content: &str, profile: &str) -> (Option<String>, Option<String>, Option<String>) {
+        let mut access_key = None;
+        let mut secret_key = None;
+        let mut session_token = None;
+        let mut in_target_section = false;
+
+        let section_header = format!("[{}]", profile);
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_target_section = trimmed == section_header;
+                continue;
+            }
+            if in_target_section {
+                if let Some((key, value)) = trimmed.split_once('=') {
+                    let key = key.trim();
+                    let value = value.trim();
+                    match key {
+                        "aws_access_key_id" => access_key = Some(value.to_string()),
+                        "aws_secret_access_key" => secret_key = Some(value.to_string()),
+                        "aws_session_token" => session_token = Some(value.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        (access_key, secret_key, session_token)
+    }
+
+    fn parse_aws_config_region(content: &str, profile: &str) -> Option<String> {
+        let mut region = None;
+        let mut in_target_section = false;
+
+        // In config file, default profile is [default], others are [profile name]
+        let section_headers: Vec<String> = if profile == "default" {
+            vec!["[default]".to_string(), "[profile default]".to_string()]
+        } else {
+            vec![format!("[profile {}]", profile)]
+        };
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_target_section = section_headers.iter().any(|h| h == trimmed);
+                continue;
+            }
+            if in_target_section {
+                if let Some((key, value)) = trimmed.split_once('=') {
+                    if key.trim() == "region" {
+                        region = Some(value.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        region
+    }
+
+    /// Interactive managed on-prem initialization
+    async fn init_managed_on_prem_interactive(&self, name: Option<String>, region: Option<String>, local: bool) -> Result<()> {
+        use std::io::{self, Write};
+
+        println!("\n╔══════════════════════════════════════════════════════════════════╗");
+        println!("║          Managed On-Premises Deployment Setup (AWS)              ║");
+        println!("╚══════════════════════════════════════════════════════════════════╝\n");
+
+        // Check for Docker
+        let docker_check = Command::new("docker").arg("--version").output();
+        if docker_check.is_err() || !docker_check.unwrap().status.success() {
+            bail!("Docker is required but not found. Please install Docker first.");
+        }
+
+        // Get app name
+        let app_name = match name {
+            Some(n) => n,
+            None => {
+                print!("Enter app name: ");
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                let trimmed = input.trim().to_string();
+                if trimmed.is_empty() {
+                    bail!("App name is required");
+                }
+                trimmed
+            }
+        };
+
+        // Validate app name
+        if !app_name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            bail!("App name must contain only alphanumeric characters, hyphens, and underscores");
+        }
+
+        // Check AWS credentials
+        let aws_profile = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".to_string());
+        let (aws_key, aws_secret, detected_region, aws_session_token) = Self::detect_aws_credentials()
+            .ok_or_else(|| anyhow::anyhow!(
+                "AWS credentials not found.\n\n\
+                Please set up AWS credentials using one of these methods:\n\
+                1. Set environment variables:\n\
+                   export AWS_ACCESS_KEY_ID=your_key\n\
+                   export AWS_SECRET_ACCESS_KEY=your_secret\n\
+                   export AWS_REGION=us-west-2\n\n\
+                2. Configure ~/.aws/credentials:\n\
+                   [default]\n\
+                   aws_access_key_id = your_key\n\
+                   aws_secret_access_key = your_secret\n\n\
+                3. Use a named profile:\n\
+                   export AWS_PROFILE=my-profile\n\n\
+                Required IAM policies:\n\
+                • ec2:* (VPC, subnets, security groups)\n\
+                • autoscaling:* (Auto Scaling Groups, launch templates)\n\
+                • s3:* (bucket creation and management)\n\
+                • iam:* (create user, role, instance profile)\n\
+                • sts:GetCallerIdentity"
+            ))?;
+
+        let aws_region = region
+            .or(detected_region)
+            .unwrap_or_else(|| "us-west-2".to_string());
+
+        if std::env::var("AWS_ACCESS_KEY_ID").is_ok() {
+            println!("AWS credentials detected (from environment)");
+        } else if aws_profile == "default" {
+            println!("AWS credentials detected (from ~/.aws/credentials)");
+        } else {
+            println!("AWS credentials detected (profile: {})", aws_profile);
+        }
+        println!("Region: {}", aws_region);
+
+        // Display what will be created
+        println!("\nThis will create the following AWS resources:");
+        println!("  • VPC with 3 subnets across availability zones");
+        println!("  • S3 bucket for enclave images");
+        println!("  • EC2 Auto Scaling Group and Launch Template");
+        println!("  • IAM user with scoped permissions");
+        println!("  • IAM role and instance profile for EC2");
+        println!("\nAll resources will be tagged for easy identification and cleanup.\n");
+
+        print!("Do you want to proceed? [y/N]: ");
+        io::stdout().flush()?;
+        let mut confirm = String::new();
+        io::stdin().read_line(&mut confirm)?;
+        if !confirm.trim().eq_ignore_ascii_case("y") {
+            println!("Aborted.");
+            return Ok(());
+        }
+
+        // Pull the provisioner image (unless --local is set)
+        if local {
+            println!("\nUsing local provisioner image (--local)...");
+        } else {
+            println!("\nPulling provisioner image...");
+            let pull_output = Command::new("docker")
+                .args(&["pull", "codeberg.org/caution/caution-managed-on-prem-aws-provisioner:latest"])
+                .output()
+                .context("Failed to pull provisioner image")?;
+
+            if !pull_output.status.success() {
+                let stderr = String::from_utf8_lossy(&pull_output.stderr);
+                bail!("Failed to pull provisioner image: {}", stderr);
+            }
+        }
+
+        // Run the provisioner
+        println!("Provisioning AWS resources (this may take a few minutes)...");
+        println!("---");
+
+        let mut docker_args = vec![
+            "run".to_string(), "--rm".to_string(),
+            "-e".to_string(), format!("AWS_ACCESS_KEY_ID={}", aws_key),
+            "-e".to_string(), format!("AWS_SECRET_ACCESS_KEY={}", aws_secret),
+            "-e".to_string(), format!("AWS_REGION={}", aws_region),
+            "-e".to_string(), "CLI_MODE=true".to_string(),
+        ];
+
+        // Add session token if present (needed for temporary credentials/SSO)
+        if let Some(token) = aws_session_token {
+            docker_args.push("-e".to_string());
+            docker_args.push(format!("AWS_SESSION_TOKEN={}", token));
+        }
+
+        docker_args.push("codeberg.org/caution/caution-managed-on-prem-aws-provisioner:latest".to_string());
+
+        let output = Command::new("docker")
+            .args(&docker_args)
+            .output()
+            .context("Failed to run provisioner container")?;
+
+        // Always print stderr (contains progress messages)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.is_empty() {
+            eprint!("{}", stderr);
+        }
+
+        println!("---");
+
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if !stdout.is_empty() {
+                eprintln!("stdout: {}", stdout);
+            }
+            bail!("Provisioning failed (exit code: {:?})", output.status.code());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Parse the JSON output from the provisioner (CLI_MODE outputs to stdout)
+        let credentials_json: serde_json::Value = serde_json::from_str(&stdout)
+            .with_context(|| {
+                if stdout.trim().is_empty() {
+                    "Provisioner returned empty output (expected JSON)".to_string()
+                } else {
+                    format!("Failed to parse provisioner output as JSON. Raw output:\n{}", stdout)
+                }
+            })?;
+
+        let deployment_id = credentials_json["deployment_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing deployment_id in provisioner output"))?;
+
+        // Authenticate with Caution
+        let auth_config = self.ensure_authenticated().await?;
+
+        // Create app on Caution
+        println!("\nCreating app on Caution...");
+        let mut loader = Loader::new("Creating app", LoaderStyle::Processing);
+
+        // Create the app first
+        let create_body = serde_json::json!({
+            "name": app_name,
+            "cmd": "echo 'Please configure your Procfile'"
+        });
+
+        let create_response = self.client
+            .post(format!("{}/api/resources", self.base_url))
+            .header("X-Session-ID", &auth_config.session_id)
+            .json(&create_body)
+            .send()
+            .await
+            .context("Failed to create app")?;
+
+        if !create_response.status().is_success() {
+            loader.stop();
+            let status = create_response.status();
+            let error = create_response.text().await?;
+            bail!("Failed to create app (status {}): {}", status, error);
+        }
+
+        let app_data: serde_json::Value = create_response.json().await
+            .context("Failed to parse create app response")?;
+
+        let resource_id = app_data["id"].as_str().unwrap_or("");
+        let git_url = app_data["git_url"].as_str().unwrap_or("");
+
+        loader.stop();
+        println!("App created: {}", app_name);
+
+        // Now register the managed on-prem credentials
+        println!("Registering managed on-prem configuration...");
+        let mut loader = Loader::new("Registering credentials", LoaderStyle::Processing);
+
+        // Add resource_id to credentials
+        let mut creds_with_resource = credentials_json.clone();
+        creds_with_resource["resource_id"] = serde_json::json!(resource_id);
+
+        let register_response = self.client
+            .post(format!("{}/api/resources/managed-onprem", self.base_url))
+            .header("X-Session-ID", &auth_config.session_id)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_string(&creds_with_resource)?)
+            .send()
+            .await
+            .context("Failed to register managed on-prem credentials")?;
+
+        if !register_response.status().is_success() {
+            loader.stop();
+            let status = register_response.status();
+            let error = register_response.text().await?;
+            bail!("Failed to register credentials (status {}): {}", status, error);
+        }
+
+        loader.stop();
+
+        // Save local state
+        let caution_dir = dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?
+            .join(".caution")
+            .join(&app_name);
+
+        fs::create_dir_all(&caution_dir)?;
+
+        let managed_state = serde_json::json!({
+            "deployment_id": deployment_id,
+            "resource_id": resource_id,
+            "app_name": app_name,
+            "aws_region": aws_region,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+        });
+
+        fs::write(
+            caution_dir.join("managed-on-prem.json"),
+            serde_json::to_string_pretty(&managed_state)?,
+        )?;
+
+        // Also save deployment.json in current directory
+        self.save_deployment(resource_id)?;
+
+        // Set up git remote
+        if !git_url.is_empty() {
+            self.set_git_remote(git_url)?;
+        }
+
+        println!("\n╔══════════════════════════════════════════════════════════════════╗");
+        println!("║                    Setup Complete!                               ║");
+        println!("╚══════════════════════════════════════════════════════════════════╝");
+        println!("\nApp: {}", app_name);
+        println!("Resource ID: {}", resource_id);
+        println!("Deployment ID: {}", deployment_id);
+        println!("Git URL: {}", git_url);
+        println!("\nState saved to: {}", caution_dir.display());
+        println!("\nNext steps:");
+        println!("  1. Create your Procfile with 'build:' and 'run:' commands");
+        println!("  2. Push to deploy: git push caution main");
+        println!("\nTo tear down this deployment:");
+        println!("  caution teardown --managed-on-prem");
+
+        Ok(())
+    }
+
+    /// Tear down managed on-prem deployment
+    async fn teardown_managed_on_prem(&self, force: bool) -> Result<()> {
+        use std::io::{self, Write};
+
+        println!("\n╔══════════════════════════════════════════════════════════════════╗");
+        println!("║          Managed On-Premises Teardown (AWS)                      ║");
+        println!("╚══════════════════════════════════════════════════════════════════╝\n");
+
+        // Try to find local state
+        let deployment = self.load_deployment().ok();
+        let resource_id = deployment.as_ref().map(|d| d.resource_id.clone());
+
+        // Look for managed-on-prem.json in ~/.caution/*/
+        let home = dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?;
+        let caution_dir = home.join(".caution");
+
+        let mut managed_state: Option<serde_json::Value> = None;
+        let mut managed_state_path: Option<PathBuf> = None;
+
+        if let Some(ref rid) = resource_id {
+            // Look for state file that matches this resource_id
+            if let Ok(entries) = fs::read_dir(&caution_dir) {
+                for entry in entries.flatten() {
+                    let state_path = entry.path().join("managed-on-prem.json");
+                    if state_path.exists() {
+                        if let Ok(content) = fs::read_to_string(&state_path) {
+                            if let Ok(state) = serde_json::from_str::<serde_json::Value>(&content) {
+                                if state.get("resource_id").and_then(|v| v.as_str()) == Some(rid) {
+                                    managed_state = Some(state);
+                                    managed_state_path = Some(entry.path());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (deployment_id, app_name, aws_region) = match &managed_state {
+            Some(state) => {
+                let did = state["deployment_id"].as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Missing deployment_id in state file"))?;
+                let name = state["app_name"].as_str().unwrap_or("unknown");
+                let region = state["aws_region"].as_str().unwrap_or("us-west-2");
+                (did.to_string(), name.to_string(), region.to_string())
+            }
+            None => {
+                bail!("No managed on-prem state found.\n\
+                       Run this command from your app directory or ensure ~/.caution/<app>/managed-on-prem.json exists.");
+            }
+        };
+
+        println!("Found managed on-prem deployment:");
+        println!("  App: {}", app_name);
+        println!("  Deployment ID: {}", deployment_id);
+        println!("  Region: {}", aws_region);
+
+        if !force {
+            println!("\n⚠️  WARNING: This will permanently destroy:");
+            println!("    • The Caution app and all deployment data");
+            println!("    • AWS VPC and all associated resources");
+            println!("    • S3 bucket and all stored images");
+            println!("    • IAM user, role, and policies");
+            println!("\n    This action cannot be undone!\n");
+
+            print!("Type the app name to confirm deletion [{}]: ", app_name);
+            io::stdout().flush()?;
+            let mut confirm = String::new();
+            io::stdin().read_line(&mut confirm)?;
+            if confirm.trim() != app_name {
+                println!("Aborted.");
+                return Ok(());
+            }
+        }
+
+        // Check AWS credentials for teardown
+        let (aws_key, aws_secret, _, aws_session_token) = Self::detect_aws_credentials()
+            .ok_or_else(|| anyhow::anyhow!(
+                "AWS credentials required for teardown.\n\
+                 Please set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables."
+            ))?;
+
+        // Destroy Caution resource first
+        if let Some(ref rid) = resource_id {
+            println!("\nDestroying Caution app...");
+            let mut loader = Loader::new("Destroying app", LoaderStyle::Processing);
+
+            let auth_config = self.ensure_authenticated().await?;
+            let response = self.client
+                .delete(format!("{}/api/resources/{}", self.base_url, rid))
+                .header("X-Session-ID", &auth_config.session_id)
+                .query(&[("force_delete", "true")])
+                .send()
+                .await;
+
+            loader.stop();
+
+            match response {
+                Ok(resp) if resp.status().is_success() => {
+                    println!("Caution app destroyed");
+                }
+                Ok(resp) => {
+                    let error = resp.text().await.unwrap_or_default();
+                    eprintln!("Warning: Failed to destroy Caution app: {}", error);
+                }
+                Err(e) => {
+                    eprintln!("Warning: Failed to destroy Caution app: {}", e);
+                }
+            }
+        }
+
+        // Run teardown container
+        println!("\nDestroying AWS infrastructure...");
+        let mut loader = Loader::new("Running teardown", LoaderStyle::Processing);
+
+        // Pull the image first (in case it's not cached)
+        let _ = Command::new("docker")
+            .args(&["pull", "codeberg.org/caution/caution-managed-on-prem-aws-provisioner:latest"])
+            .output();
+
+        let mut teardown_args = vec![
+            "run".to_string(), "--rm".to_string(),
+            "-e".to_string(), format!("AWS_ACCESS_KEY_ID={}", aws_key),
+            "-e".to_string(), format!("AWS_SECRET_ACCESS_KEY={}", aws_secret),
+            "-e".to_string(), format!("AWS_REGION={}", aws_region),
+            "-e".to_string(), format!("DEPLOYMENT_ID={}", deployment_id),
+            "-e".to_string(), "TEARDOWN=true".to_string(),
+        ];
+
+        // Add session token if present (needed for temporary credentials/SSO)
+        if let Some(token) = aws_session_token {
+            teardown_args.push("-e".to_string());
+            teardown_args.push(format!("AWS_SESSION_TOKEN={}", token));
+        }
+
+        teardown_args.push("codeberg.org/caution/caution-managed-on-prem-aws-provisioner:latest".to_string());
+
+        let output = Command::new("docker")
+            .args(&teardown_args)
+            .output()
+            .context("Failed to run teardown")?;
+
+        loader.stop();
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("Warning: AWS teardown may have failed: {}", stderr);
+            eprintln!("You may need to manually clean up resources in AWS console.");
+        } else {
+            println!("AWS infrastructure destroyed");
+        }
+
+        // Clean up local state
+        if let Some(path) = managed_state_path {
+            if let Err(e) = fs::remove_dir_all(&path) {
+                eprintln!("Warning: Failed to remove local state: {}", e);
+            } else {
+                println!("Local state cleaned up");
+            }
+        }
+
+        // Remove .caution/deployment.json
+        let deployment_file = PathBuf::from(".caution").join("deployment.json");
+        if deployment_file.exists() {
+            let _ = fs::remove_file(&deployment_file);
+        }
+
+        println!("\n╔══════════════════════════════════════════════════════════════════╗");
+        println!("║                    Teardown Complete                              ║");
+        println!("╚══════════════════════════════════════════════════════════════════╝");
+        println!("\nAll managed on-prem resources have been destroyed.");
 
         Ok(())
     }
@@ -3540,8 +4114,21 @@ pub async fn run() -> Result<()> {
         Commands::Login => {
             client.login().await?;
         }
-        Commands::Init { managed_on_prem, config } => {
-            client.init(managed_on_prem, config).await?;
+        Commands::Init { managed_on_prem, platform, name, region, local, config } => {
+            if managed_on_prem && platform != "aws" {
+                bail!("Only --platform aws is currently supported for managed on-prem deployments");
+            }
+            client.init(managed_on_prem, name, region, local, config).await?;
+        }
+        Commands::Teardown { managed_on_prem, platform, force } => {
+            if managed_on_prem {
+                if platform != "aws" {
+                    bail!("Only --platform aws is currently supported for managed on-prem deployments");
+                }
+                client.teardown_managed_on_prem(force).await?;
+            } else {
+                bail!("Please specify --managed-on-prem to tear down managed infrastructure");
+            }
         }
         Commands::Verify { attestation_url, from_local, app_source_url, pcrs, no_cache } => {
             client.verify(attestation_url, from_local, app_source_url, pcrs, no_cache).await?;
