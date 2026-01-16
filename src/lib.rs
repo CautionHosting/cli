@@ -134,15 +134,15 @@ enum Commands {
     Init {
         #[arg(long, help = "Set up managed on-premises deployment")]
         managed_on_prem: bool,
-        #[arg(long, help = "Cloud platform for managed on-prem deployment", default_value = "aws")]
+        #[arg(long, requires = "managed_on_prem", help = "Cloud platform (default: aws)", default_value = "aws")]
         platform: String,
-        #[arg(long, help = "App name for managed on-prem deployment")]
+        #[arg(long, help = "App name (default: current directory name)")]
         name: Option<String>,
-        #[arg(long, help = "AWS region for managed on-prem deployment (default: us-west-2)")]
+        #[arg(long, requires = "managed_on_prem", help = "AWS region (default: us-west-2)")]
         region: Option<String>,
-        #[arg(long, help = "Use local provisioner image (skip docker pull)")]
+        #[arg(long, requires = "managed_on_prem", help = "Use local provisioner image (skip docker pull)")]
         local: bool,
-        #[arg(long, hide = true, help = "Path to JSON config file (deprecated, use --managed-on-prem)")]
+        #[arg(long, requires = "managed_on_prem", help = "Path to encrypted credentials file from manual Docker setup")]
         config: Option<PathBuf>,
     },
     #[command(about = "Tear down a managed on-premises deployment")]
