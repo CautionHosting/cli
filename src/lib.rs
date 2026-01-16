@@ -3526,6 +3526,7 @@ build: docker build -t app .
                 match self.add_single_key(&config.session_id, &key_name, &k).await {
                     Ok(()) => {
                         println!("Added: {}", key_name);
+                        println!("  {}", k);
                         added += 1;
                     }
                     Err(e) => println!("Skipped {}: {}", key_name, e),
@@ -3540,6 +3541,7 @@ build: docker build -t app .
             let key_name = name.unwrap_or_else(|| "key".to_string());
             self.add_single_key(&config.session_id, &key_name, key_content).await?;
             println!("Added: {}", key_name);
+            println!("  {}", key_content);
         } else if let Some(path) = key_file {
             let key_content = fs::read_to_string(&path)
                 .context("Failed to read SSH key file")?
@@ -3559,6 +3561,7 @@ build: docker build -t app .
 
             self.add_single_key(&config.session_id, &key_name, &key_content).await?;
             println!("Added: {}", key_name);
+            println!("  {}", key_content);
         } else {
             bail!("Provide a key file, --key, or --from-agent");
         }
@@ -3636,10 +3639,14 @@ build: docker build -t app .
             } else {
                 println!("SSH Keys:");
                 for key in keys {
-                    let id = key["id"].as_str().unwrap_or("unknown");
                     let name = key["name"].as_str().unwrap_or("untitled");
                     let fingerprint = key["fingerprint"].as_str().unwrap_or("unknown");
-                    println!("  [{}] {} - {}", id, name, fingerprint);
+                    let fingerprint = fingerprint.strip_prefix("SHA256:").unwrap_or(fingerprint);
+                    let public_key = key["public_key"].as_str().unwrap_or("");
+                    println!("  {} ({})", name, fingerprint);
+                    if !public_key.is_empty() {
+                        println!("    {}", public_key);
+                    }
                 }
             }
             Ok(())
