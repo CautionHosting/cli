@@ -1828,9 +1828,19 @@ build: docker build -t app .
             }
         }
 
+        let app_name = name.unwrap_or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+                .map(|s| s.to_lowercase().replace(' ', "-"))
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or_else(|| "app".to_string())
+        });
+
         log_verbose(self.verbose, "Creating app on server...");
         let body = serde_json::json!({
-            "cmd": cmd
+            "cmd": cmd,
+            "name": app_name
         });
 
         let mut loader = Loader::new("Setting up your app", LoaderStyle::Processing);
@@ -2142,26 +2152,20 @@ build: docker build -t app .
             bail!("Docker is required but not found. Please install Docker first.");
         }
 
-        // Get app name
-        let app_name = match name {
-            Some(n) => n,
-            None => {
-                print!("Enter app name: ");
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                let trimmed = input.trim().to_string();
-                if trimmed.is_empty() {
-                    bail!("App name is required");
-                }
-                trimmed
-            }
-        };
+        let app_name = name.unwrap_or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+                .map(|s| s.to_lowercase().replace(' ', "-"))
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or_else(|| "app".to_string())
+        });
 
-        // Validate app name
         if !app_name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
             bail!("App name must contain only alphanumeric characters, hyphens, and underscores");
         }
+
+        println!("App name: {}", app_name);
 
         // Check AWS credentials
         let aws_profile = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".to_string());
