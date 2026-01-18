@@ -729,7 +729,8 @@ aws_region: us-east-1
             ""
         };
 
-        let procfile_content = format!(r#"binary: /app/myapp
+        let procfile_content = format!(r#"# Caution Procfile - https://docs.caution.co/reference/procfile/
+binary: /app/myapp
 build: docker build -t app .
 {source_line}
 {managed_on_prem_section}"#);
@@ -742,7 +743,7 @@ build: docker build -t app .
         if managed_on_prem {
             println!("Configure AWS deployment settings in the managed_on_prem section");
         }
-        println!("To learn more visit https://git.distrust.co/public/caution");
+        println!("Learn more: https://docs.caution.co/reference/procfile/");
 
         Ok(())
     }
@@ -2911,6 +2912,7 @@ build: docker build -t app .
 
     async fn verify(&self, attestation_url_opt: Option<String>, from_local: bool, app_source_url: Option<String>, pcrs_file: Option<String>, no_cache: bool) -> Result<()> {
         println!("Verifying enclave attestation...");
+        println!("Learn more: https://docs.caution.co/concepts/attestation/");
 
         let attestation_url = if let Some(u) = attestation_url_opt {
             u
