@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_cbor;
 use base64::{Engine as _, engine::general_purpose};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -66,6 +66,14 @@ fn log_verbose(verbose: bool, msg: &str) {
     if verbose {
         eprintln!("[VERBOSE] {}", msg);
     }
+}
+
+fn ssh_fingerprint(key: &str) -> String {
+    let parts: Vec<&str> = key.split_whitespace().collect();
+    parts.get(1)
+        .and_then(|key_data| general_purpose::STANDARD.decode(key_data).ok())
+        .map(|decoded| format!("SHA256:{}", general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&decoded))))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn check_dependencies(verbose: bool) -> Result<()> {
@@ -1278,7 +1286,9 @@ build: docker build -t app .
             session: sign_resp.challenge_id.clone(),
         };
 
-        println!("Tap your security key to sign the request...");
+        println!("\nData to be signed:");
+        println!("{}", serde_json::to_string_pretty(body)?);
+        println!("\nTap your security key to sign the request.");
         let assertion = self.get_assertion(&login_resp, &self.base_url)?;
 
         let fido_response_b64 = general_purpose::URL_SAFE_NO_PAD.encode(&assertion.response_json);
@@ -3522,19 +3532,37 @@ build: docker build -t app .
                 bail!("No keys found in ssh-agent. Run 'ssh-add' first.");
             }
 
-            let mut added = 0;
-            for (k, comment) in keys {
-                let key_name = name.clone().unwrap_or(comment);
-                match self.add_single_key(&config.session_id, &key_name, &k).await {
-                    Ok(()) => {
-                        println!("Added: {}", key_name);
-                        println!("  {}", k);
-                        added += 1;
-                    }
-                    Err(e) => println!("Skipped {}: {}", key_name, e),
+            let index = if keys.len() > 1 {
+                for (i ,(k, comment)) in keys.iter().enumerate() {
+                    let key_name = name.clone().unwrap_or_else(|| comment.clone());
+                    let fingerprint = ssh_fingerprint(k);
+                    println!("{}. [{}], [{}]", i + 1, key_name, fingerprint);
                 }
-            }
-            println!("{} key(s) added.", added);
+
+                print!("Which key would you like to add? (1-{}): ", keys.len());
+                io::stdout().flush().unwrap();
+
+                let mut input = String::new();
+                io::stdin().read_line(&mut input).unwrap();
+
+                match input.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= keys.len() => n - 1,
+                    _ => bail!("Invalid number, please select a number between 1 and {}", keys.len()),
+                }
+            } else {
+                let (k, comment) = &keys[0];
+                let key_name = name.clone().unwrap_or(comment.clone());
+                let fingerprint = ssh_fingerprint(k);
+                println!("Adding SSH key: {} ({})", key_name, fingerprint);
+                0
+            };
+
+            let (k, comment) = &keys[index];
+            let fingerprint = ssh_fingerprint(k);
+            let key_name = name.clone().unwrap_or(comment.clone());
+
+            self.add_single_key(&config.session_id, &key_name, k).await?;
+            println!("Added SSH key: [{}] [{}]", key_name, fingerprint);
         } else if let Some(key_str) = key {
             let key_content = key_str.trim();
             if !key_content.starts_with("ssh-") {
@@ -3637,18 +3665,14 @@ build: docker build -t app .
                 .ok_or_else(|| anyhow::anyhow!("Invalid response format"))?;
 
             if keys.is_empty() {
-                println!("No SSH keys found. Add one with 'ssh-keys add'");
+                println!("No SSH keys found. Add one with 'caution ssh-keys add'");
             } else {
                 println!("SSH Keys:");
                 for key in keys {
                     let name = key["name"].as_str().unwrap_or("untitled");
-                    let fingerprint = key["fingerprint"].as_str().unwrap_or("unknown");
-                    let fingerprint = fingerprint.strip_prefix("SHA256:").unwrap_or(fingerprint);
                     let public_key = key["public_key"].as_str().unwrap_or("");
+                    let fingerprint = ssh_fingerprint(public_key);
                     println!("  {} ({})", name, fingerprint);
-                    if !public_key.is_empty() {
-                        println!("    {}", public_key);
-                    }
                 }
             }
             Ok(())
