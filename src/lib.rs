@@ -138,6 +138,8 @@ enum Commands {
     },
     #[command(about = "Login to your Caution account")]
     Login,
+    #[command(about = "Logout and clear local session")]
+    Logout,
     #[command(about = "Initialize a new deployment in the current directory")]
     Init {
         #[arg(long, help = "Set up managed on-premises deployment")]
@@ -335,7 +337,6 @@ struct RegisterBeginResponse {
 
 #[derive(Deserialize)]
 struct RegisterFinishResponse {
-    session_id: String,
     expires_at: String,
 }
 
@@ -399,8 +400,22 @@ struct PubKeyCredParam {
 
 #[derive(Deserialize)]
 struct LoginFinishResponse {
-    session_id: String,
     expires_at: String,
+}
+
+/// Extract session ID from Set-Cookie header
+fn extract_session_from_cookies(response: &reqwest::Response) -> Option<String> {
+    response.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("caution_session="))
+        .and_then(|cookie| {
+            // Parse "caution_session=VALUE; path=/; ..."
+            cookie.strip_prefix("caution_session=")
+                .and_then(|rest| rest.split(';').next())
+                .map(|s| s.to_string())
+        })
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -450,7 +465,7 @@ struct ApiClient {
     base_url: String,
     client: reqwest::Client,
     config_path: PathBuf,
-    deployment_path: PathBuf,
+    deployment_path: Option<PathBuf>,
     verbose: bool,
 }
 
@@ -468,13 +483,13 @@ impl ApiClient {
             .context("Failed to create config directory")?;
         let config_path = config_dir.join("config.json");
 
-        // Local deployment info in the current git repo
-        let current_dir = std::env::current_dir()
-            .context("Failed to get current directory")?;
-        let caution_dir = current_dir.join(".caution");
-        fs::create_dir_all(&caution_dir)
-            .context("Failed to create .caution directory")?;
-        let deployment_path = caution_dir.join("deployment.json");
+        // Local deployment info in the current git repo (optional - may not have a valid cwd)
+        let deployment_path = std::env::current_dir().ok().map(|current_dir| {
+            let caution_dir = current_dir.join(".caution");
+            // Try to create the directory, but don't fail if we can't
+            let _ = fs::create_dir_all(&caution_dir);
+            caution_dir.join("deployment.json")
+        });
 
         log_verbose(verbose, &format!("Config file: {:?}", config_path));
         log_verbose(verbose, &format!("Deployment file: {:?}", deployment_path));
@@ -487,6 +502,12 @@ impl ApiClient {
             deployment_path,
             verbose,
         })
+    }
+
+    /// Get deployment path, creating .caution directory if needed
+    fn get_deployment_path(&self) -> Result<&PathBuf> {
+        self.deployment_path.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Cannot access current directory. Please run this command from a valid directory."))
     }
 
     fn frontend_url(&self) -> String {
@@ -547,17 +568,19 @@ impl ApiClient {
     }
 
     fn save_deployment(&self, resource_id: &str) -> Result<()> {
+        let deployment_path = self.get_deployment_path()?;
         let deployment_info = DeploymentInfo {
             resource_id: resource_id.to_string(),
         };
         let json = serde_json::to_string_pretty(&deployment_info)?;
-        fs::write(&self.deployment_path, json)?;
-        log_verbose(self.verbose, &format!("Saved deployment info to {:?}", self.deployment_path));
+        fs::write(deployment_path, json)?;
+        log_verbose(self.verbose, &format!("Saved deployment info to {:?}", deployment_path));
         Ok(())
     }
 
     fn load_deployment(&self) -> Result<DeploymentInfo> {
-        let content = fs::read_to_string(&self.deployment_path)
+        let deployment_path = self.get_deployment_path()?;
+        let content = fs::read_to_string(deployment_path)
             .context("No deployment found. Run 'init' first")?;
         let deployment_info: DeploymentInfo = serde_json::from_str(&content)?;
         Ok(deployment_info)
@@ -886,15 +909,18 @@ build: docker build -t app .
         log_verbose(self.verbose, &format!("Response status: {}", response.status()));
 
         if response.status().is_success() {
+            // Extract session from Set-Cookie header (not response body)
+            let session_id = extract_session_from_cookies(&response)
+                .ok_or_else(|| anyhow::anyhow!("No session cookie in response"))?;
+
             let finish_resp: RegisterFinishResponse = response.json().await?;
 
             println!("\nFIDO2 registration successful!");
             println!("\nYou are now logged in:");
-            println!("Session ID: {}", finish_resp.session_id);
             println!("Expires: {}", finish_resp.expires_at);
 
             self.save_config(
-                finish_resp.session_id.clone(),
+                session_id.clone(),
                 finish_resp.expires_at.clone(),
             )?;
 
@@ -904,7 +930,7 @@ build: docker build -t app .
             println!("\nYou're registered as an alpha user. You can now:");
             println!("  • Create apps with 'caution init'");
             println!("  • Deploy with 'git push caution main'");
-            println!("\nDashboard: {}/dashboard?session={}", self.frontend_url(), finish_resp.session_id);
+            println!("\nDashboard: {}/dashboard", self.frontend_url());
             println!("=======================================================\n");
 
             Ok(())
@@ -918,7 +944,7 @@ build: docker build -t app .
         log_verbose(self.verbose, "Starting FIDO2 login...");
 
         let (session_id, _expires_at) = self.perform_login().await?;
-        println!("Session ID: {}", session_id);
+        println!("Login successful");
 
         match self.check_onboarding_status(&session_id).await {
             Ok(status) => {
@@ -930,7 +956,7 @@ build: docker build -t app .
                     println!("  1. Verify your email address {}", if status.email_verified { "✓" } else { "✗" });
                     println!("  2. Add payment information {}", if status.payment_method_added { "✓" } else { "✗" });
                     println!("\nOnboarding URL:");
-                    println!("  {}/onboarding?session={}", self.frontend_url(), session_id);
+                    println!("  {}/onboarding", self.frontend_url());
                     println!("\nYou must complete onboarding before you can create apps.");
                     println!("=======================================================\n");
                 }
@@ -938,6 +964,39 @@ build: docker build -t app .
             Err(e) => {
                 log_verbose(self.verbose, &format!("Could not check onboarding status: {}", e));
             }
+        }
+
+        Ok(())
+    }
+
+    async fn logout(&self) -> Result<()> {
+        // Try to invalidate session on server if we have a config
+        if let Ok(config) = self.load_config() {
+            log_verbose(self.verbose, "Invalidating session on server...");
+            match self.client
+                .post(format!("{}/auth/logout", self.base_url))
+                .header("X-Session-ID", &config.session_id)
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => {
+                    log_verbose(self.verbose, "Session invalidated on server");
+                }
+                Ok(response) => {
+                    log_verbose(self.verbose, &format!("Server returned {}", response.status()));
+                }
+                Err(e) => {
+                    log_verbose(self.verbose, &format!("Could not reach server: {}", e));
+                }
+            }
+        }
+
+        // Delete local config
+        if self.config_path.exists() {
+            std::fs::remove_file(&self.config_path)?;
+            println!("Logged out successfully");
+        } else {
+            println!("Not logged in");
         }
 
         Ok(())
@@ -1233,14 +1292,18 @@ build: docker build -t app .
             .await?;
 
         if response.status().is_success() {
+            // Extract session from Set-Cookie header (not response body)
+            let session_id = extract_session_from_cookies(&response)
+                .ok_or_else(|| anyhow::anyhow!("No session cookie in response"))?;
+
             let finish_resp: LoginFinishResponse = response.json().await?;
 
             self.save_config(
-                finish_resp.session_id.clone(),
+                session_id.clone(),
                 finish_resp.expires_at.clone(),
             )?;
 
-            Ok((finish_resp.session_id, finish_resp.expires_at))
+            Ok((session_id, finish_resp.expires_at))
         } else {
             let status = response.status();
             let error = response.text().await?;
@@ -2585,7 +2648,7 @@ build: docker build -t app .
         }
 
         println!("\n╔══════════════════════════════════════════════════════════════════╗");
-        println!("║                    Teardown Complete                              ║");
+        println!("║                    Teardown Complete                             ║");
         println!("╚══════════════════════════════════════════════════════════════════╝");
         println!("\nAll managed on-prem resources have been destroyed.");
 
@@ -4150,6 +4213,9 @@ pub async fn run() -> Result<()> {
         }
         Commands::Login => {
             client.login().await?;
+        }
+        Commands::Logout => {
+            client.logout().await?;
         }
         Commands::Init { managed_on_prem, platform, name, region, local, config } => {
             if managed_on_prem && platform != "aws" {
