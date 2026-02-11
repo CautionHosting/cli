@@ -2810,11 +2810,25 @@ build: docker build -t app .
         Ok(())
     }
 
+    fn pin_archive_url_to_commit(url: &str, commit: &str) -> String {
+        if let Some(archive_pos) = url.find("/archive/") {
+            format!("{}/archive/{}.tar.gz", &url[..archive_pos], commit)
+        } else {
+            url.to_string()
+        }
+    }
+
     async fn build_and_get_pcrs(&self, external_manifest: Option<enclave_builder::EnclaveManifest>, no_cache: bool) -> Result<enclave_builder::PcrValues> {
         let (enclave_source, enclave_version) = if let Some(ref manifest) = external_manifest {
             match &manifest.enclave_source {
-                enclave_builder::EnclaveSource::GitArchive { urls, .. } => {
-                    (urls.first().cloned().unwrap_or_default(), "unused".to_string())
+                enclave_builder::EnclaveSource::GitArchive { urls, commit } => {
+                    let url = urls.first().cloned().unwrap_or_default();
+                    let pinned = if let Some(commit) = commit {
+                        Self::pin_archive_url_to_commit(&url, commit)
+                    } else {
+                        url
+                    };
+                    (pinned, "unused".to_string())
                 }
                 enclave_builder::EnclaveSource::GitRepository { url, branch, .. } => {
                     (url.clone(), branch.clone())
@@ -2832,6 +2846,20 @@ build: docker build -t app .
                 log_verbose(self.verbose, &format!("Using default enclave source: {}", enclave_builder::ENCLAVE_SOURCE));
                 (enclave_builder::ENCLAVE_SOURCE.to_string(), "unused".to_string())
             }
+        };
+
+        let framework_source = if let Some(ref manifest) = external_manifest {
+            match &manifest.framework_source {
+                enclave_builder::FrameworkSource::GitArchive { url, commit } => {
+                    if let Some(commit) = commit {
+                        Self::pin_archive_url_to_commit(url, commit)
+                    } else {
+                        url.clone()
+                    }
+                }
+            }
+        } else {
+            enclave_builder::FRAMEWORK_SOURCE.to_string()
         };
 
         let cache_key = if let Some(ref manifest) = external_manifest {
@@ -2858,7 +2886,7 @@ build: docker build -t app .
             "local",
             &enclave_source,
             &enclave_version,
-            enclave_builder::FRAMEWORK_SOURCE,
+            &framework_source,
             "local",
             &cache_key,
             enclave_builder::CacheType::Reproduction,
