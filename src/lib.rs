@@ -461,6 +461,16 @@ struct UserStatus {
     onboarding_complete: bool,
 }
 
+#[derive(Deserialize)]
+struct OrgSettings {
+    require_pin: bool,
+}
+
+#[derive(Deserialize)]
+struct Organization {
+    id: String,
+}
+
 struct ApiClient {
     base_url: String,
     client: reqwest::Client,
@@ -966,6 +976,20 @@ build: docker build -t app .
             }
         }
 
+        // Check if PIN requirement is disabled and warn the user
+        match self.check_org_security_settings(&session_id).await {
+            Ok(settings) => {
+                if !settings.require_pin {
+                    println!("\n⚠️  WARNING: PIN verification is disabled for your organization.");
+                    println!("   For production use, enable PIN requirement in Security settings:");
+                    println!("   {}/dashboard -> Security", self.frontend_url());
+                }
+            }
+            Err(e) => {
+                log_verbose(self.verbose, &format!("Could not check security settings: {}", e));
+            }
+        }
+
         Ok(())
     }
 
@@ -1015,6 +1039,38 @@ build: docker build -t app .
 
         let status: UserStatus = response.json().await?;
         Ok(status)
+    }
+
+    async fn check_org_security_settings(&self, session_id: &str) -> Result<OrgSettings> {
+        // Get the user's organizations
+        let orgs_response = self.client
+            .get(format!("{}/api/organizations", self.base_url))
+            .header("X-Session-ID", session_id)
+            .send()
+            .await?;
+
+        if !orgs_response.status().is_success() {
+            bail!("Failed to get organizations: {}", orgs_response.status());
+        }
+
+        let orgs: Vec<Organization> = orgs_response.json().await?;
+        if orgs.is_empty() {
+            bail!("No organizations found");
+        }
+
+        // Get the first org's settings
+        let settings_response = self.client
+            .get(format!("{}/api/organizations/{}/settings", self.base_url, orgs[0].id))
+            .header("X-Session-ID", session_id)
+            .send()
+            .await?;
+
+        if !settings_response.status().is_success() {
+            bail!("Failed to get security settings: {}", settings_response.status());
+        }
+
+        let settings: OrgSettings = settings_response.json().await?;
+        Ok(settings)
     }
 
     fn make_credential(&self, options: &RegisterBeginResponse, base_url: &str) -> Result<serde_json::Value> {
