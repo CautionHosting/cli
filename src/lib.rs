@@ -2983,6 +2983,11 @@ build: docker build -t app .
         let ports = self.read_procfile_ports();
         log_verbose(self.verbose, &format!("Ports: {:?}", ports));
 
+        let e2e = self.read_procfile_field("e2e")
+            .map(|v| v.to_lowercase() == "true")
+            .unwrap_or(false);
+        log_verbose(self.verbose, &format!("E2E encryption: {}", e2e));
+
         let deployment = if let Some(ref bin_path) = binary_path {
             log_verbose(self.verbose, &format!("Using build_enclave_auto with binary: {}", bin_path));
             builder.build_enclave_auto(
@@ -2995,7 +3000,7 @@ build: docker build -t app .
                 metadata,
                 external_manifest,
                 &ports,
-                false,
+                e2e,
             ).await
         } else {
             log_verbose(self.verbose, "Using build_enclave (no binary specified)");
@@ -3009,7 +3014,7 @@ build: docker build -t app .
                 metadata,
                 external_manifest,
                 &ports,
-                false,
+                e2e,
             ).await
         }.context("Failed to build enclave locally")?;
         loader.stop();
