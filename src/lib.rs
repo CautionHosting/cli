@@ -76,6 +76,52 @@ fn ssh_fingerprint(key: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn render_qr_code(url: &str) -> Result<()> {
+    use qrcode::{QrCode, EcLevel};
+
+    let code = QrCode::with_error_correction_level(url.as_bytes(), EcLevel::L)
+        .context("Failed to generate QR code")?;
+    let modules = code.to_colors();
+    let width = code.width();
+    let height = modules.len() / width;
+
+    // Quiet zone: 1 module each side (minimal but sufficient for scanning)
+    let quiet = 1;
+    let total_width = width + quiet * 2;
+    let total_height = height + quiet * 2;
+
+    // Inverted rendering for dark terminal backgrounds:
+    // dark module = space (blends with background), light module = █
+    // Half-block chars pack 2 rows per terminal line
+    let is_dark = |row: usize, col: usize| -> bool {
+        if row < quiet || row >= quiet + height || col < quiet || col >= quiet + width {
+            false
+        } else {
+            modules[(row - quiet) * width + (col - quiet)] == qrcode::types::Color::Dark
+        }
+    };
+
+    let mut row = 0;
+    while row < total_height {
+        let mut line = String::new();
+        for col in 0..total_width {
+            let top = is_dark(row, col);
+            let bottom = if row + 1 < total_height { is_dark(row + 1, col) } else { false };
+
+            match (top, bottom) {
+                (true, true) => line.push(' '),
+                (true, false) => line.push('▄'),
+                (false, true) => line.push('▀'),
+                (false, false) => line.push('█'),
+            }
+        }
+        println!("{}", line);
+        row += 2;
+    }
+
+    Ok(())
+}
+
 fn check_dependencies(verbose: bool) -> Result<()> {
     log_verbose(verbose, "Checking dependencies...");
 
@@ -137,7 +183,10 @@ enum Commands {
         alpha_code: String,
     },
     #[command(about = "Login to your Caution account")]
-    Login,
+    Login {
+        #[arg(long, help = "Use QR code for cross-device authentication (no local security key needed)")]
+        qr: bool,
+    },
     #[command(about = "Logout and clear local session")]
     Logout,
     #[command(about = "Initialize a new deployment in the current directory")]
@@ -401,6 +450,20 @@ struct PubKeyCredParam {
 #[derive(Deserialize)]
 struct LoginFinishResponse {
     expires_at: String,
+}
+
+#[derive(Deserialize)]
+struct QrLoginBeginResponse {
+    token: String,
+    url: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+struct QrLoginStatusResponse {
+    status: String,
+    session_id: Option<String>,
+    expires_at: Option<String>,
 }
 
 /// Extract session ID from Set-Cookie header
@@ -977,6 +1040,100 @@ build: docker build -t app .
         }
 
         // Check if PIN requirement is disabled and warn the user
+        match self.check_org_security_settings(&session_id).await {
+            Ok(settings) => {
+                if !settings.require_pin {
+                    println!("\n⚠️  WARNING: PIN verification is disabled for your organization.");
+                    println!("   For production use, enable PIN requirement in Security settings:");
+                    println!("   {}/dashboard -> Security", self.frontend_url());
+                }
+            }
+            Err(e) => {
+                log_verbose(self.verbose, &format!("Could not check security settings: {}", e));
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn login_qr(&self) -> Result<()> {
+        log_verbose(self.verbose, "Starting QR code cross-device login...");
+
+        // Step 1: Request a QR login token from the gateway
+        let response = self.client
+            .post(format!("{}/auth/qr-login/begin", self.base_url))
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            let error = response.text().await?;
+            bail!("Failed to start QR login: {}", error);
+        }
+
+        let begin_resp: QrLoginBeginResponse = response.json().await?;
+        log_verbose(self.verbose, &format!("QR token: {}", begin_resp.token));
+        log_verbose(self.verbose, &format!("QR URL: {}", begin_resp.url));
+
+        // Step 2: Render the QR code in the terminal
+        println!();
+        render_qr_code(&begin_resp.url)?;
+        println!();
+        println!("Scan the QR code with your phone, or open this URL:");
+        println!("  {}", begin_resp.url);
+        println!();
+
+        // Step 3: Poll for completion
+        let mut loader = Loader::new("Waiting for authentication...", LoaderStyle::Processing);
+
+        let poll_result = async {
+            let timeout = Duration::from_secs(180); // 3 minutes
+            let start = std::time::Instant::now();
+
+            loop {
+                if start.elapsed() > timeout {
+                    bail!("QR login timed out. Please try again.");
+                }
+
+                tokio::time::sleep(Duration::from_secs(2)).await;
+
+                let status_resp = self.client
+                    .get(format!("{}/auth/qr-login/status", self.base_url))
+                    .query(&[("token", &begin_resp.token)])
+                    .send()
+                    .await?;
+
+                if !status_resp.status().is_success() {
+                    log_verbose(self.verbose, "Status poll failed, retrying...");
+                    continue;
+                }
+
+                let status: QrLoginStatusResponse = status_resp.json().await?;
+                log_verbose(self.verbose, &format!("Poll status: {}", status.status));
+
+                match status.status.as_str() {
+                    "completed" => {
+                        let session_id = status.session_id
+                            .ok_or_else(|| anyhow::anyhow!("Completed but no session_id returned"))?;
+                        let expires_at = status.expires_at
+                            .ok_or_else(|| anyhow::anyhow!("Completed but no expires_at returned"))?;
+
+                        self.save_config(session_id.clone(), expires_at)?;
+                        return Ok(session_id);
+                    }
+                    "expired" => {
+                        bail!("QR login token expired. Please try again.");
+                    }
+                    // "pending" or "authenticated" — keep polling
+                    _ => continue,
+                }
+            }
+        }.await;
+
+        loader.stop();
+
+        let session_id = poll_result?;
+        println!("Login successful");
+
         match self.check_org_security_settings(&session_id).await {
             Ok(settings) => {
                 if !settings.require_pin {
@@ -4283,7 +4440,7 @@ pub async fn run() -> Result<()> {
     }
 
     match &cli.command {
-        Commands::Register { .. } | Commands::Login => {
+        Commands::Register { .. } | Commands::Login { .. } => {
             if let Err(e) = check_gateway_connectivity(&cli.url, cli.verbose).await {
                 eprintln!("Pre-flight check failed");
                 return Err(e);
@@ -4300,8 +4457,12 @@ pub async fn run() -> Result<()> {
         Commands::Register { alpha_code } => {
             client.register(&alpha_code).await?;
         }
-        Commands::Login => {
-            client.login().await?;
+        Commands::Login { qr } => {
+            if qr {
+                client.login_qr().await?;
+            } else {
+                client.login().await?;
+            }
         }
         Commands::Logout => {
             client.logout().await?;
