@@ -41,10 +41,6 @@ rpassword = "7.3"
 # Attestation verification
 bootproof-sdk = { git = "https://git.distrust.co/public/bootproof.git" }
 coset = "0.3"
-x509-parser = "0.16"
-ring = "0.17"
-webpki = "0.22"
-pem = "3.0"
 
 # Archive handling
 flate2 = "1.0"

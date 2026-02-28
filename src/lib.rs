@@ -33,7 +33,6 @@ mod loader;
 use loader::{Loader, LoaderStyle};
 
 mod attestation;
-use attestation::verify_attestation;
 
 fn prompt_for_pin() -> Result<Option<String>> {
     use std::io::{self, Write};
@@ -3246,6 +3245,7 @@ build: docker build -t app .
             nonce
         };
 
+        let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(&nonce);
         println!("\nChallenge nonce (sent): {}", hex::encode(&nonce));
 
         log_verbose(self.verbose, &format!("Requesting attestation from: {}", attestation_url));
@@ -3253,12 +3253,12 @@ build: docker build -t app .
 
         #[derive(Serialize)]
         struct AttestationRequest {
-            nonce: Vec<u8>,
+            nonce: String,
         }
 
         let response = self.client
             .post(&attestation_url)
-            .json(&AttestationRequest { nonce: nonce.clone() })
+            .json(&AttestationRequest { nonce: nonce_b64 })
             .send()
             .await
             .context("Failed to fetch attestation document")?;
@@ -3269,24 +3269,21 @@ build: docker build -t app .
 
         #[derive(Deserialize)]
         struct AttestationResponse {
-            attestation_document: String,
+            document: String,
             manifest: Option<serde_json::Value>,
         }
 
         let attest_resp: AttestationResponse = response.json().await
             .context("Failed to parse attestation response as JSON")?;
 
-        let attestation_b64 = &attest_resp.attestation_document;
+        let attestation_b64 = &attest_resp.document;
         log_verbose(self.verbose, &format!("Received attestation: {} bytes", attestation_b64.len()));
         let attestation_bytes = base64::engine::general_purpose::STANDARD.decode(attestation_b64)
-            .context("Failed to decode inner attestation")?;
+            .context("Failed to decode attestation document")?;
 
-        println!("\nVerifying attestation...");
-        let (remote_pcrs, document) = verify_attestation(&attestation_b64, &nonce)
-            .context("Attestation verification failed")?;
-
-        println!("✓ Challenge nonce (received): {}", hex::encode(&remote_pcrs.nonce));
-        println!("✓ Attestation verified successfully");
+        println!("\nExtracting remote PCR values...");
+        let remote_pcrs = attestation::extract_pcrs(&attestation_bytes)
+            .context("Failed to extract PCRs from attestation document")?;
 
         println!("\nRemote PCR values (from deployed enclave):");
         println!("  PCR0: {}", remote_pcrs.pcr0);
@@ -3447,64 +3444,76 @@ build: docker build -t app .
             bail!("Cannot verify attestation: enclave is in debug mode");
         }
 
-        println!("\nDoing a bootproof-sdk verification");
-        let pcrs: Result<NitroPcrs, hex::FromHexError> = [
-            (0, &remote_pcrs.pcr0),
-            (1, &remote_pcrs.pcr1),
-            (2, &remote_pcrs.pcr2),
+        println!("\nVerifying attestation with bootproof-sdk...");
+        let expected_nitro_pcrs: NitroPcrs = [
+            (0u8, hex::decode(&expected_pcrs.pcr0).context("bad PCR0 hex")?),
+            (1u8, hex::decode(&expected_pcrs.pcr1).context("bad PCR1 hex")?),
+            (2u8, hex::decode(&expected_pcrs.pcr2).context("bad PCR2 hex")?),
         ]
         .into_iter()
-        .map(|(i, pcr)| hex::decode(pcr).map(|pcr| (i, pcr)))
         .collect();
         let nitro = Nitro::new(
             attestation_bytes,
-            pcrs.context("bad pcr hex")?
+            expected_nitro_pcrs,
         ).context("could not build bootproof nitro attestation")?;
         let duration_since_epoch = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .context("could not get time since epoch")?;
-        nitro
-            .verify(duration_since_epoch, &nonce)
-            .context("could not verify Nitro attestation using bootproof-sdk")?;
+        match nitro.verify(duration_since_epoch, &nonce) {
+            Ok(payload) => {
+                println!("✓ Certificate chain verified against AWS Nitro root CA");
+                println!("✓ All certificates are within validity period");
+                println!("✓ COSE signature verified");
+                println!("✓ Nonce verified (prevents replay attacks)");
+                println!("✓ PCR values match expected");
 
-        println!("\nComparing PCR values...");
-        let pcrs_match = expected_pcrs.pcr0 == remote_pcrs.pcr0
-            && expected_pcrs.pcr1 == remote_pcrs.pcr1
-            && expected_pcrs.pcr2 == remote_pcrs.pcr2;
-
-        if pcrs_match {
-            if let serde_cbor::Value::Map(map) = &document &&
-                let Some(serde_cbor::Value::Bytes(user_data)) = map.get(&"user_data".to_string().into()) {
-                    println!();
-                    match str::from_utf8(user_data) {
-                        Ok(user_data) => {
-                            println!("User data: {user_data}");
-                        },
-                        Err(_) => {
-                            println!("User data: {user_data:?}");
-                        },
+                if let serde_cbor::Value::Map(map) = &payload {
+                    if let Some(serde_cbor::Value::Bytes(user_data)) = map.get(&serde_cbor::Value::Text("user_data".to_string())) {
+                        println!();
+                        match str::from_utf8(user_data) {
+                            Ok(user_data) => {
+                                println!("User data: {user_data}");
+                            },
+                            Err(_) => {
+                                println!("User data: {user_data:?}");
+                            },
+                        }
                     }
-            }
+                }
 
-            println!("\n✓ Attestation verification PASSED");
-            println!("The deployed enclave matches the expected PCRs.");
-            println!("This means the code running in the enclave is exactly what you expect.");
-            println!("\nPowered by: Caution (https://caution.co)");
-            Ok(())
-        } else {
-            println!("\n✗ Attestation verification FAILED");
-            println!("The deployed enclave does NOT match the expected PCRs.");
-            println!("\nDifferences:");
-            if expected_pcrs.pcr0 != remote_pcrs.pcr0 {
-                println!("  PCR0: expected {} != remote {}", expected_pcrs.pcr0, remote_pcrs.pcr0);
+                println!("\n✓ Attestation verification PASSED");
+                println!("The deployed enclave matches the expected PCRs.");
+                println!("This means the code running in the enclave is exactly what you expect.");
+                println!("\nPowered by: Caution (https://caution.co)");
+                Ok(())
             }
-            if expected_pcrs.pcr1 != remote_pcrs.pcr1 {
-                println!("  PCR1: expected {} != remote {}", expected_pcrs.pcr1, remote_pcrs.pcr1);
+            Err(e) => {
+                println!("\n✗ Attestation verification FAILED");
+                println!("Error: {e}");
+                println!("\nPCR comparison:");
+                if expected_pcrs.pcr0 != remote_pcrs.pcr0 {
+                    println!("  PCR0: MISMATCH");
+                    println!("    expected: {}", expected_pcrs.pcr0);
+                    println!("    remote:   {}", remote_pcrs.pcr0);
+                } else {
+                    println!("  PCR0: match");
+                }
+                if expected_pcrs.pcr1 != remote_pcrs.pcr1 {
+                    println!("  PCR1: MISMATCH");
+                    println!("    expected: {}", expected_pcrs.pcr1);
+                    println!("    remote:   {}", remote_pcrs.pcr1);
+                } else {
+                    println!("  PCR1: match");
+                }
+                if expected_pcrs.pcr2 != remote_pcrs.pcr2 {
+                    println!("  PCR2: MISMATCH");
+                    println!("    expected: {}", expected_pcrs.pcr2);
+                    println!("    remote:   {}", remote_pcrs.pcr2);
+                } else {
+                    println!("  PCR2: match");
+                }
+                bail!("Attestation verification failed - {e}");
             }
-            if expected_pcrs.pcr2 != remote_pcrs.pcr2 {
-                println!("  PCR2: expected {} != remote {}", expected_pcrs.pcr2, remote_pcrs.pcr2);
-            }
-            bail!("PCR verification failed - the deployed code may have been tampered with");
         }
     }
 
