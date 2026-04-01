@@ -1,3 +1,6 @@
+# This repo is being depricated --> visit https://codeberg.org/caution/platform/src/branch/main/src/cli/README.md
+
+
 # Caution CLI
 
 Command-line interface for [Caution](https://caution.co) — deploy and verify reproducible secure enclaves.
