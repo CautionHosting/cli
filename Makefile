@@ -1,139 +1,88 @@
 # SPDX-FileCopyrightText: 2025 Caution SEZC
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 
-VERSION := 0.1.0-alpha
-DOCKER_BUILDKIT=1
-GIT_REF := $(shell git log -1 --format=%H)
-GIT_AUTHOR := $(shell git log -1 --format=%an)
-GIT_PUBKEY := $(shell git log -1 --format=%GK)
-GIT_TIMESTAMP := $(shell git log -1 --format=%cd --date=iso)
-,:=,
-export
-
-ifdef REPRODUCE
-	include dist/release.env
-	export
-endif
-
-ifdef NOCACHE
-	NO_CACHE := --no-cache
-endif
-
--include .env
-export
-
-OUT_DIR := out
+CARGO ?= cargo
+CARGO_TARGET_DIR ?= target
+OUT_DIR ?= out
+# Historical output name retained for utils/install.sh compatibility.
 BINARY := caution-linux-x86_64
+CAUTION_CLI_GIT_SHA ?= $(shell git rev-parse HEAD)
+SOURCE_DATE_EPOCH ?= 1
+FEATURES ?=
+CARGO_FEATURES := $(if $(FEATURES),--features $(FEATURES))
+RELEASE_DIR ?= $(OUT_DIR)/release
 GPG ?= gpg
+DOCKER ?= docker
+export CAUTION_CLI_GIT_SHA SOURCE_DATE_EPOCH CARGO_TARGET_DIR CARGO OUT_DIR FEATURES RELEASE_DIR GPG DOCKER
 
 .DEFAULT_GOAL := build
-.PHONY: build clean release sign verify tag reproduce install
+.PHONY: build build-host build-stagex test lint install install-cli install-cli-host \
+	build-cli build-cli-host install-cli-stagex check-release release sign verify reproduce \
+	release-cli sign-cli verify-cli reproduce-cli clean test-install test-release test-build-host
 
-## Primary targets
+# Host builds support the native PC/SC stack. No release artifact is published.
+build: build-host
 
-build: $(OUT_DIR)/release.env $(OUT_DIR)/manifest.txt $(OUT_DIR)/$(BINARY)
+build-host:
+	python3 -B utils/build_host.py
 
-$(OUT_DIR)/$(BINARY): Containerfile Cargo.toml Cargo.lock $(shell find src -type f) | $(OUT_DIR)
-	SOURCE_DATE_EPOCH=1 \
-	docker build \
-		--progress=plain \
-		--build-arg SOURCE_DATE_EPOCH=1 \
-		--build-arg VERSION="$(VERSION)" \
-		--build-arg GIT_REF="$(GIT_REF)" \
-		--build-arg GIT_AUTHOR="$(GIT_AUTHOR)" \
-		--build-arg GIT_PUBKEY="$(GIT_PUBKEY)" \
-		--build-arg GIT_TIMESTAMP="$(GIT_TIMESTAMP)" \
-		$(NO_CACHE) \
-		-t caution-cli \
-		-f Containerfile \
-		--target export \
-		.
-	@docker rm -f cli-extract 2>/dev/null || true
-	docker create --name cli-extract caution-cli
-	docker cp cli-extract:/caution $(OUT_DIR)/$(BINARY)
-	docker rm cli-extract
-	@echo "CLI binary available at $(OUT_DIR)/$(BINARY)"
+build-cli-host: build-host
 
-$(OUT_DIR):
-	mkdir -p $@
+# Explicit pinned StageX Linux/x86_64 build. Outputs only the exported binary.
+build-stagex:
+	mkdir -p "$(OUT_DIR)"
+	$(DOCKER) buildx build --platform linux/amd64 --target export --provenance=false \
+		$(if $(NOCACHE),--no-cache) \
+		--build-arg CAUTION_CLI_GIT_SHA="$(CAUTION_CLI_GIT_SHA)" \
+		--output "type=local,dest=$(OUT_DIR)/stagex" \
+		-f Containerfile .
+	install -m 0755 "$(OUT_DIR)/stagex/caution" "$(OUT_DIR)/$(BINARY)"
 
-$(OUT_DIR)/release.env: $(shell git ls-files) | $(OUT_DIR)
-	echo 'VERSION=$(VERSION)'              > $(OUT_DIR)/release.env
-	echo 'GIT_REF=$(GIT_REF)'             >> $(OUT_DIR)/release.env
-	echo 'GIT_AUTHOR=$(GIT_AUTHOR)'       >> $(OUT_DIR)/release.env
-	echo 'GIT_PUBKEY=$(GIT_PUBKEY)'       >> $(OUT_DIR)/release.env
-	echo 'GIT_TIMESTAMP=$(GIT_TIMESTAMP)' >> $(OUT_DIR)/release.env
+# Exercise the local crates explicitly, including their unit/integration tests.
+test: test-install test-release test-build-host
+	$(CARGO) test --locked -p cli $(CARGO_FEATURES)
+	$(CARGO) test --locked --manifest-path crates/caution-config/Cargo.toml
+	$(CARGO) test --locked --manifest-path crates/environment-heuristics/Cargo.toml
 
-$(OUT_DIR)/source.tar.gz: | $(OUT_DIR)
-	git archive --format=tar.gz --prefix=caution-$(VERSION)/ -o $@ $(GIT_REF)
+test-install:
+	python3 -B -m unittest discover -s tests -p test_install.py
 
-$(OUT_DIR)/source.zip: | $(OUT_DIR)
-	git archive --format=zip --prefix=caution-$(VERSION)/ -o $@ $(GIT_REF)
+test-release:
+	python3 -B -m unittest discover -s tests -p test_release.py
 
-$(OUT_DIR)/manifest.txt: $(OUT_DIR)/$(BINARY) $(OUT_DIR)/release.env $(OUT_DIR)/source.tar.gz $(OUT_DIR)/source.zip | $(OUT_DIR)
-	openssl sha256 -r \
-		$(OUT_DIR)/$(BINARY) \
-		$(OUT_DIR)/release.env \
-		$(OUT_DIR)/source.tar.gz \
-		$(OUT_DIR)/source.zip \
-	| sed -e 's| \*$(OUT_DIR)/| |g' -e 's| \./| |g' \
-	> $@
+test-build-host:
+	python3 -B -m unittest discover -s tests -p test_build_host.py
 
-## Release, Signing, Verification, and Reproduction Targets
+lint:
+	$(CARGO) clippy --locked --all-targets $(CARGO_FEATURES) -- -D warnings
+	$(CARGO) clippy --locked --manifest-path crates/caution-config/Cargo.toml --all-targets -- -D warnings
+	$(CARGO) clippy --locked --manifest-path crates/environment-heuristics/Cargo.toml --all-targets -- -D warnings
+
+install: build-host
+	./utils/install.sh
+
+install-cli install-cli-host: install
+build-cli: build-stagex
+install-cli-stagex: build-stagex
+	./utils/install.sh
+
+# Prepare NEW release assets outside dist. This never tags, commits, or uploads.
+# Run only from the reviewed source commit, then reproduce independently.
+check-release:
+	python3 -B utils/release.py check
+
+release release-cli:
+	python3 -B utils/release.py release
+
+sign sign-cli:
+	python3 -B utils/release.py sign
+
+verify verify-cli:
+	python3 -B utils/release.py verify
+
+reproduce reproduce-cli:
+	python3 -B utils/release.py reproduce
 
 clean:
+	$(CARGO) clean
 	rm -rf $(OUT_DIR)
-
-release: clean
-	$(MAKE) NOCACHE=1 VERSION=$(VERSION)
-	rm -rf dist/*
-	mkdir -p dist
-	cp $(OUT_DIR)/$(BINARY) $(OUT_DIR)/release.env $(OUT_DIR)/manifest.txt dist/
-	@echo ""
-	@echo "Release assets in dist/:"
-	@ls -lh dist/
-	@echo ""
-	@echo "Next steps:"
-	@echo "  1. make sign"
-	@echo "  2. git add dist/ && git commit -m 'Release $(VERSION)'"
-	@echo "  3. make tag"
-	@echo "  4. git push && git push --tags"
-	@echo "  5. Upload dist/* to Codeberg release"
-
-sign:
-	@set -e; \
-	git config --get user.signingkey 2>&1 >/dev/null || { \
-		echo "Error: git user.signingkey is not defined"; \
-		exit 1; \
-	}; \
-	keyid=$$(git config --get user.signingkey); \
-	fingerprint=$$(echo "$$keyid" | sed 's/.*\([A-Z0-9]\{16\}\).*/\1/g'); \
-	$(GPG) --armor \
-		--detach-sig \
-		--local-user "$$keyid" \
-		--output dist/manifest.$${fingerprint}.asc \
-		dist/manifest.txt; \
-	cp dist/manifest.$${fingerprint}.asc $(OUT_DIR)/; \
-	echo "Signed: dist/manifest.$${fingerprint}.asc (also copied to $(OUT_DIR)/)"
-
-verify: | dist/manifest.txt
-	@set -e; \
-	for file in dist/manifest.*.asc; do \
-		echo "\nVerifying: $${file}\n"; \
-		$(GPG) --verify $${file} dist/manifest.txt; \
-	done
-
-tag: | dist/release.env
-	@set -e; \
-	version=$$(grep '^VERSION=' dist/release.env | cut -d= -f2); \
-	echo "Creating signed tag v$${version}..."; \
-	git tag -s -f "v$${version}" -m "Release $${version}"; \
-	echo "Created signed tag: v$${version}"
-
-reproduce: clean | $(OUT_DIR)
-	$(MAKE) REPRODUCE=true NOCACHE=1
-	diff -q $(OUT_DIR)/manifest.txt dist/manifest.txt
-	@echo "Reproduction successful - manifests match"
-
-install: build
-	@./utils/install.sh

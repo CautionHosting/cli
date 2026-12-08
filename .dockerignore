@@ -1,0 +1,7 @@
+.git
+.gitignore
+/target
+/out
+/dist
+**/target
+**/.env

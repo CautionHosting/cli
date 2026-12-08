@@ -5,13 +5,14 @@
 set -e
 
 BINARY_NAME="caution"
-SOURCE="out/caution-linux-x86_64"
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SOURCE="$REPO_ROOT/out/caution-linux-x86_64"
 INSTALL_DIR="${HOME}/.local/bin"
 
 # Check if source binary exists
 if [ ! -f "$SOURCE" ]; then
     echo "Error: $SOURCE not found"
-    echo "Run 'make build' first to build the CLI"
+    echo "Run 'make -C \"$REPO_ROOT\" build' first to build the CLI"
     exit 1
 fi
 
