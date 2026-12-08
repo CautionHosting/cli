@@ -415,6 +415,206 @@ fn local_keyring_keeps_all_holders_and_rejects_duplicates() {
     assert!(unique_certificates(&[first.clone(), first]).is_err());
 }
 
+fn armored_holder(suite: sequoia_openpgp::cert::CipherSuite) -> (String, String) {
+    let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+        .set_cipher_suite(suite)
+        .add_userid("ecc warning holder")
+        .add_signing_subkey()
+        .add_authentication_subkey()
+        .add_storage_encryption_subkey()
+        .generate()
+        .unwrap();
+    let mut bytes = Vec::new();
+    cert.armored().serialize(&mut bytes).unwrap();
+    (
+        String::from_utf8(bytes).unwrap(),
+        cert.fingerprint().to_string(),
+    )
+}
+
+#[test]
+fn warns_on_cv25519_encryption_subkey() {
+    use sequoia_openpgp::cert::CipherSuite;
+    let (cv25519, cv_fingerprint) = armored_holder(CipherSuite::Cv25519);
+    let (p256, p256_fingerprint) = armored_holder(CipherSuite::P256);
+    let warnings = unique_certificates(&[cv25519, p256]).unwrap();
+    assert_eq!(
+        warnings,
+        [
+            format!(
+                "Holder {cv_fingerprint} encrypts with a 256-bit elliptic-curve key (Cv25519), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+            ),
+            format!(
+                "Holder {p256_fingerprint} encrypts with a 256-bit elliptic-curve key (NIST P-256), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+            ),
+        ]
+    );
+}
+
+/// An RSA-3072 holder plus one extra storage-encryption subkey that Sequoia cannot generate.
+fn armored_holder_with_extra_subkey(
+    algo: sequoia_openpgp::types::PublicKeyAlgorithm,
+    mpis: sequoia_openpgp::crypto::mpi::PublicKey,
+) -> (String, String) {
+    use sequoia_openpgp::{
+        cert::{CertBuilder, CipherSuite},
+        packet::{
+            Key, Packet,
+            key::{Key4, PublicParts, SubordinateRole},
+            signature::SignatureBuilder,
+        },
+        types::{KeyFlags, SignatureType},
+    };
+    let (cert, _) = CertBuilder::new()
+        .set_cipher_suite(CipherSuite::RSA3k)
+        .add_userid("extra subkey holder")
+        .add_signing_subkey()
+        .add_authentication_subkey()
+        .add_storage_encryption_subkey()
+        .generate()
+        .unwrap();
+    let key: Key<PublicParts, SubordinateRole> =
+        Key4::new(std::time::SystemTime::now(), algo, mpis)
+            .unwrap()
+            .into();
+    let mut signer = cert
+        .primary_key()
+        .key()
+        .clone()
+        .parts_into_secret()
+        .unwrap()
+        .into_keypair()
+        .unwrap();
+    let binding = key
+        .bind(
+            &mut signer,
+            &cert,
+            SignatureBuilder::new(SignatureType::SubkeyBinding)
+                .set_key_flags(KeyFlags::empty().set_storage_encryption())
+                .unwrap(),
+        )
+        .unwrap();
+    let cert = cert
+        .insert_packets(vec![Packet::from(key), binding.into()])
+        .unwrap();
+    let mut bytes = Vec::new();
+    cert.armored().serialize(&mut bytes).unwrap();
+    (
+        String::from_utf8(bytes).unwrap(),
+        cert.fingerprint().to_string(),
+    )
+}
+
+#[test]
+fn warns_for_secp256k1_and_x25519_subkeys_through_the_real_path() {
+    use sequoia_openpgp::{
+        crypto::mpi::{MPI, PublicKey},
+        types::{Curve, HashAlgorithm, PublicKeyAlgorithm, SymmetricAlgorithm},
+    };
+    let mut point = vec![0x04u8];
+    point.extend_from_slice(&[7u8; 64]);
+    let (secp256k1, secp_fingerprint) = armored_holder_with_extra_subkey(
+        PublicKeyAlgorithm::ECDH,
+        PublicKey::ECDH {
+            curve: Curve::from_oid(&[0x2B, 0x81, 0x04, 0x00, 0x0A]),
+            q: MPI::new(&point),
+            hash: HashAlgorithm::SHA256,
+            sym: SymmetricAlgorithm::AES256,
+        },
+    );
+    let (x25519, x25519_fingerprint) = armored_holder_with_extra_subkey(
+        PublicKeyAlgorithm::Unknown(25),
+        PublicKey::Unknown {
+            mpis: Box::new([]),
+            rest: vec![9u8; 32].into_boxed_slice(),
+        },
+    );
+    // Each holder also has an RSA-3072 storage-encryption subkey and is otherwise valid.
+    let warnings = unique_certificates(&[secp256k1, x25519]).unwrap();
+    assert_eq!(
+        warnings,
+        [
+            format!(
+                "Holder {secp_fingerprint} encrypts with a 256-bit elliptic-curve key (secp256k1), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+            ),
+            format!(
+                "Holder {x25519_fingerprint} encrypts with a 256-bit elliptic-curve key (X25519), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+            ),
+        ]
+    );
+}
+
+#[test]
+fn warns_once_per_holder_with_several_matching_subkeys() {
+    use sequoia_openpgp::cert::CipherSuite;
+    let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+        .set_cipher_suite(CipherSuite::Cv25519)
+        .add_userid("two encryption subkeys")
+        .add_signing_subkey()
+        .add_authentication_subkey()
+        .add_storage_encryption_subkey()
+        .add_storage_encryption_subkey()
+        .generate()
+        .unwrap();
+    let mut bytes = Vec::new();
+    cert.armored().serialize(&mut bytes).unwrap();
+    let warnings = unique_certificates(&[String::from_utf8(bytes).unwrap()]).unwrap();
+    assert_eq!(warnings.len(), 1);
+}
+
+#[test]
+fn no_warning_for_rsa3072_or_p384() {
+    use sequoia_openpgp::cert::CipherSuite;
+    let holders = [CipherSuite::RSA3k, CipherSuite::P384]
+        .map(|suite| armored_holder(suite).0)
+        .to_vec();
+    assert!(unique_certificates(&holders).unwrap().is_empty());
+}
+
+#[test]
+fn ecc_256_labels_cover_every_listed_key_type() {
+    use sequoia_openpgp::{
+        crypto::mpi::{MPI, PublicKey},
+        types::{Curve, HashAlgorithm, PublicKeyAlgorithm, SymmetricAlgorithm},
+    };
+    let ecdh = |curve| PublicKey::ECDH {
+        curve,
+        q: MPI::new(&[4]),
+        hash: HashAlgorithm::SHA256,
+        sym: SymmetricAlgorithm::AES256,
+    };
+    let label = |curve| ecc_256_label(PublicKeyAlgorithm::ECDH, &ecdh(curve));
+    assert_eq!(label(Curve::Cv25519), Some("Cv25519"));
+    assert_eq!(label(Curve::NistP256), Some("NIST P-256"));
+    assert_eq!(label(Curve::BrainpoolP256), Some("brainpoolP256r1"));
+    assert_eq!(
+        label(Curve::from_oid(&[0x2B, 0x81, 0x04, 0x00, 0x0A])),
+        Some("secp256k1")
+    );
+    assert_eq!(label(Curve::NistP384), None);
+    assert_eq!(label(Curve::NistP521), None);
+    assert_eq!(label(Curve::BrainpoolP512), None);
+    let rsa = PublicKey::RSA {
+        e: MPI::new(&[1, 0, 1]),
+        n: MPI::new(&[1]),
+    };
+    assert_eq!(
+        ecc_256_label(PublicKeyAlgorithm::RSAEncryptSign, &rsa),
+        None
+    );
+    // v6 X25519 (public-key algorithm 25) has no sequoia 1.x variant.
+    assert_eq!(
+        ecc_256_label(
+            PublicKeyAlgorithm::Unknown(25),
+            &PublicKey::Unknown {
+                mpis: Box::new([]),
+                rest: Box::new([])
+            }
+        ),
+        Some("X25519")
+    );
+}
+
 mod recipients {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
