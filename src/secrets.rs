@@ -2319,7 +2319,7 @@ pub async fn send_shard(
             generation_time,
         )
         .await
-        .map(|response| (response, None))
+        .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     } else {
         summary.print(None);
@@ -2332,7 +2332,7 @@ pub async fn send_shard(
             Some(holder),
         )
         .await
-        .map(|sent| (sent.response, Some(sent.transport)))
+        .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     };
     let (status, transport) = status.map_err(|source| {
@@ -2353,7 +2353,7 @@ pub async fn send_shard(
     match status {
         locksmith::models::SendSignedEncryptedShardResponse::Accepted { remaining } => {
             output::success(share_acceptance_message(remaining));
-            if let Some(notice) = transport.and_then(transport_notice) {
+            if let Some(notice) = transport_notice(transport) {
                 output::warning(notice);
             }
         }

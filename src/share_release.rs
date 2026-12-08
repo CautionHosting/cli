@@ -6,7 +6,7 @@ use crate::{
 use dterror::ResultExt;
 use keymaker_models::generate_quorum::{GenerateQuorumResponse, v1::Key};
 use locksmith::{
-    models::SendSignedEncryptedShardResponse,
+    client::SentShard,
     release::{self, *},
 };
 use sequoia_openpgp::{Cert, cert::CertParser, parse::Parse};
@@ -618,6 +618,12 @@ mod poll_tests;
 mod native_approval;
 use native_approval::RecoveryApproval;
 
+mod destination;
+use destination::{ReleaseDestination, post_prepare};
+#[cfg(test)]
+#[path = "share_release/destination_tests.rs"]
+mod destination_tests;
+
 pub(crate) async fn recover(
     client: &ApiClient,
     options: &Options,
@@ -626,7 +632,7 @@ pub(crate) async fn recover(
     summary: ReleaseSummary,
     destination_policy: Measurements,
     generation_time: Option<std::time::SystemTime>,
-) -> Result<SendSignedEncryptedShardResponse, InitError> {
+) -> Result<SentShard, InitError> {
     // Source reproduction/approval must not consume the release session's lifetime.
     let (url, policy) = crate::service_trust::release_config(client, options).await
         .with_context(Ctx::new("resolve key-service trust; use caution verify --service key-service to update saved trust"))?;
@@ -668,7 +674,7 @@ async fn recover_inner(
     destination_policy: Measurements,
     generation_time: Option<std::time::SystemTime>,
     native: &mut RecoveryApproval,
-) -> Result<SendSignedEncryptedShardResponse, InitError> {
+) -> Result<SentShard, InitError> {
     let address = summary.address;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -697,43 +703,44 @@ async fn recover_inner(
         release::crypto::Destination::connect(address, begun.data.context.transport_nonce.clone())
             .await
             .with_context(Ctx::new("connect destination session"))?;
-    let key = release::verify_live(
+    let user_data = release::verify_live(
         &destination.attestation,
         &begin.destination_policy,
         &begun.data.context.transport_nonce,
     )
     .with_context(Ctx::new("verify destination enclave"))?;
+    // The attested `user_data` decides V1 or V2 once; a later failure never tries the other one.
+    let transport = ReleaseDestination::classify(
+        &user_data,
+        destination.envelope.as_ref(),
+        &begun.data.context.transport_nonce,
+        &begun.data.context.bundle_hash,
+    )?;
     let prepare = PrepareRequest {
-        version: Version::V1,
+        version: transport.version(),
         session_id: begun.data.session_id.clone(),
         destination_attestation: destination.attestation.clone(),
-        destination_envelope: None,
+        destination_envelope: transport.envelope(),
         client_nonce: release::random_nonce(),
     };
-    let prepared: Attested<Prepared> = post(
-        &http,
-        &format!("{}/v1/releases/prepare", url.trim_end_matches('/')),
-        &prepare,
-    )
-    .await?;
+    let prepared: Attested<Prepared> = post_prepare(&http, url, &prepare).await?;
     release::verify_response(&prepared, &trusted, &prepare.client_nonce)
         .with_context(Ctx::new("verify attested approval challenge"))?;
     if prepared.data.request_hash
         != release::hash(&prepare).with_context(Ctx::new("prepare binding"))?
         || prepared.data.context != begun.data.context
         || prepared.data.session_id != begun.data.session_id
-        || prepared
-            .data
-            .destination_key
-            .as_ref()
-            .map(|key| key.as_slice())
-            != Some(key.as_slice())
         || prepared.data.destination_attestation_hash
             != release::hash(&destination.attestation)
                 .with_context(Ctx::new("destination binding"))?
     {
         return Err(InitError::invalid("release context was substituted"));
     }
+    // Before anything is shown for approval: the response describes the destination verified here.
+    transport.check_prepared(
+        prepared.data.destination_key,
+        prepared.data.destination.as_ref(),
+    )?;
     let attested_prepared = prepared;
     let prepared = &attested_prepared.data;
     let context_hash = release::hash(&prepared).with_context(Ctx::new("approval hash"))?;
@@ -750,11 +757,15 @@ async fn recover_inner(
     output::verbose(
         client.verbose,
         format!(
-            "Destination session key: {}; attestation hash: {}; release context hash: {context_hash}",
-            prepared
-                .destination_key
-                .map(hex::encode)
-                .unwrap_or_default(),
+            "Destination {}; attestation hash: {}; release context hash: {context_hash}",
+            match (&prepared.destination_key, &prepared.destination) {
+                (Some(key), _) => format!("session key: {}", hex::encode(key)),
+                (None, Some(xwing)) => format!(
+                    "transport: {}; commitment: {}; connection ID: {}",
+                    xwing.suite, xwing.destination_commitment, xwing.connection_id
+                ),
+                (None, None) => String::new(),
+            },
             prepared.destination_attestation_hash
         ),
     );
@@ -770,7 +781,7 @@ async fn recover_inner(
     output::verbose(
         client.verbose,
         format!(
-            "Protocol: {:?}; organization ID: {}; holder position: {}; certificate index: {}; expiry: {}",
+            "Release context version: {:?}; organization ID: {}; holder position: {}; certificate index: {}; expiry: {}",
             prepared.context.version,
             hex::encode(prepared.context.organization_id),
             prepared.context.holder_position,
@@ -814,7 +825,7 @@ async fn recover_inner(
     };
     output::status("Approval received. Requesting share re-encryption…");
     let complete = CompleteRequest {
-        version: Version::V1,
+        version: transport.version(),
         session_id: prepared.session_id.clone(),
         assertion,
     };
@@ -836,10 +847,14 @@ async fn recover_inner(
     release::crypto::verify_request(cert, &encrypted, generation_time)
         .with_context(Ctx::new("verify holder signature"))?;
     output::status("Submitting encrypted share to the destination…");
-    destination
+    let response = destination
         .send(encrypted)
         .await
-        .with_context(Ctx::new("send recrypted share"))
+        .with_context(Ctx::new("send recrypted share"))?;
+    Ok(SentShard {
+        response,
+        transport: transport.transport(),
+    })
 }
 
 #[cfg(test)]
