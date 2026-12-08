@@ -18,7 +18,12 @@ use keymaker_models::generate_quorum::{
 };
 use locksmith::bundle::KeymakerPcrPolicy;
 use sequoia_openpgp::{
-    Cert, cert::CertParser, parse::Parse, policy::StandardPolicy, serialize::Serialize as _,
+    Cert,
+    cert::CertParser,
+    parse::Parse,
+    policy::{NullPolicy, StandardPolicy},
+    serialize::Serialize as _,
+    types::PublicKeyAlgorithm,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -337,7 +342,55 @@ fn public_certificates(text: &str) -> Result<Vec<String>, InitError> {
     Ok(result)
 }
 
-fn unique_certificates(certificates: &[String]) -> Result<(), InitError> {
+/// Label of a 256-bit elliptic-curve encryption key, which a quantum computer could break.
+///
+/// Sequoia 1.x has no enum variant for secp256k1 or v6 X25519, so those are matched by curve
+/// OID and public-key algorithm number.
+fn ecc_256_label(
+    algo: PublicKeyAlgorithm,
+    mpis: &sequoia_openpgp::crypto::mpi::PublicKey,
+) -> Option<&'static str> {
+    use sequoia_openpgp::types::Curve;
+    const SECP256K1_OID: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x0A];
+    const X25519_ALGORITHM: u8 = 25;
+    if algo == PublicKeyAlgorithm::Unknown(X25519_ALGORITHM) {
+        return Some("X25519");
+    }
+    let sequoia_openpgp::crypto::mpi::PublicKey::ECDH { curve, .. } = mpis else {
+        return None;
+    };
+    match curve {
+        Curve::Cv25519 => Some("Cv25519"),
+        Curve::NistP256 => Some("NIST P-256"),
+        Curve::BrainpoolP256 => Some("brainpoolP256r1"),
+        curve if curve.oid() == SECP256K1_OID => Some("secp256k1"),
+        _ => None,
+    }
+}
+
+/// One warning for a holder whose storage-encryption subkey is a 256-bit elliptic-curve key,
+/// naming the first matching curve. Never an error: the holder still works.
+///
+/// This walk runs under `NullPolicy`: `StandardPolicy` rejects secp256k1 and algorithm-25
+/// (X25519) subkeys outright, so they would never reach the classifier and the CLI would warn
+/// on a smaller set than the dashboard. The uniqueness check keeps `StandardPolicy`.
+fn ecc_encryption_warning(cert: &Cert) -> Option<String> {
+    let curve = cert
+        .keys()
+        .with_policy(&NullPolicy::new(), None)
+        .revoked(false)
+        .for_storage_encryption()
+        .find_map(|key| ecc_256_label(key.key().pk_algo(), key.key().mpis()))?;
+    Some(format!(
+        "Holder {} encrypts with a 256-bit elliptic-curve key ({curve}), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works.",
+        cert.fingerprint()
+    ))
+}
+
+/// Checks the external PGP holders and returns the non-fatal warnings to show the user.
+/// Derived WebAuthn holders never go through here: they are not PGP certificates.
+fn unique_certificates(certificates: &[String]) -> Result<Vec<String>, InitError> {
+    let mut warnings = Vec::new();
     let mut seen = HashSet::new();
     let mut encryption_keys = HashSet::new();
     for text in certificates {
@@ -354,6 +407,7 @@ fn unique_certificates(certificates: &[String]) -> Result<(), InitError> {
         }
         let mut policy = StandardPolicy::new();
         policy.good_critical_notations(&["organization-id@caution.co", "bundle-id@caution.co"]);
+        warnings.extend(ecc_encryption_warning(&cert));
         let mut holder_encryption_keys = HashSet::new();
         for key in cert
             .keys()
@@ -379,7 +433,7 @@ fn unique_certificates(certificates: &[String]) -> Result<(), InitError> {
             }
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 pub(crate) fn policy_path(explicit: Option<&Path>) -> PathBuf {
@@ -773,7 +827,7 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
         Vec::new()
     };
     let certificates: Vec<_> = local.iter().chain(&registered).cloned().collect();
-    unique_certificates(&certificates)?;
+    let holder_warnings = unique_certificates(&certificates)?;
     let count = local.len() + participants.len();
     let (threshold, _) =
         crate::secrets::resolve_quorum_parameters(options.threshold, options.max, count)
@@ -823,6 +877,9 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
         eprintln!(
             "Your passkey authorizes release of one share. The private key stays inside the key-service enclave. The share is re-encrypted to the verified application enclave."
         );
+    }
+    for warning in &holder_warnings {
+        eprintln!("{warning}");
     }
     if interactive
         && !prompt::confirm("Create this quorum? [y/N] ")
