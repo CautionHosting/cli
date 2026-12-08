@@ -1591,7 +1591,7 @@ dependencies = [
 [[package]]
 name = "enclave-builder"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/enclave-builder.git?rev=55042697933d1097ae38bc317dc509fbbf1cfc7b#55042697933d1097ae38bc317dc509fbbf1cfc7b"
+source = "git+https://git.caution.co/public/enclave-builder.git?rev=dfed19e4ee342ec0d5234669310ac1e89411e353#dfed19e4ee342ec0d5234669310ac1e89411e353"
 dependencies = [
  "base64 0.22.1",
  "bollard",
