@@ -707,6 +707,7 @@ async fn recover_inner(
         version: Version::V1,
         session_id: begun.data.session_id.clone(),
         destination_attestation: destination.attestation.clone(),
+        destination_envelope: None,
         client_nonce: release::random_nonce(),
     };
     let prepared: Attested<Prepared> = post(
@@ -721,7 +722,12 @@ async fn recover_inner(
         != release::hash(&prepare).with_context(Ctx::new("prepare binding"))?
         || prepared.data.context != begun.data.context
         || prepared.data.session_id != begun.data.session_id
-        || prepared.data.destination_key.as_slice() != key
+        || prepared
+            .data
+            .destination_key
+            .as_ref()
+            .map(|key| key.as_slice())
+            != Some(key.as_slice())
         || prepared.data.destination_attestation_hash
             != release::hash(&destination.attestation)
                 .with_context(Ctx::new("destination binding"))?
@@ -745,7 +751,10 @@ async fn recover_inner(
         client.verbose,
         format!(
             "Destination session key: {}; attestation hash: {}; release context hash: {context_hash}",
-            hex::encode(prepared.destination_key),
+            prepared
+                .destination_key
+                .map(hex::encode)
+                .unwrap_or_default(),
             prepared.destination_attestation_hash
         ),
     );

@@ -207,3 +207,16 @@ async fn deployment_release_resolves_exact_target_trust_and_bundle() {
         SendShardError::BareTarget { .. }
     ));
 }
+
+#[test]
+fn legacy_transport_warning_text() {
+    use locksmith::transport::Transport;
+    assert_eq!(
+        transport_notice(Transport::LegacyX25519),
+        Some(
+            "warning: this receiver predates X-Wing; the share was sent over classical X25519. \
+             Redeploy the application to get post-quantum transport."
+        )
+    );
+    assert_eq!(transport_notice(Transport::XWing), None);
+}
