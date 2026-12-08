@@ -3,45 +3,79 @@
 
 [package]
 name = "cli"
-version = "0.1.0"
+version = "0.2.5"
 edition = "2024"
+
+[package.metadata.caution]
+min-version = "0.2.5"
 
 [[bin]]
 name = "caution"
 path = "src/bin/caution.rs"
 
 [dependencies]
-# Was workspace = true, now explicit versions
-anyhow = "1.0"
+webauthn-rs-proto = "0.5.5"
+# Explicit versions mirror the source platform's workspace dependencies.
+thiserror = "1"
+dterror = "0.3"
 reqwest = { version = "0.12", features = ["json", "cookies"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"
-tokio = { version = "1.41", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1"
 tempfile = "3.8"
+uuid = { version = "1.0", features = ["v4", "serde"] }
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+url = "2"
 
-# TODO: pin this
-# Internal dependencies (from platform repo)
-enclave-builder = { git = "https://codeberg.org/caution/platform.git", branch = "main" }
+# Internal dependencies
+# Public source revision reviewed alongside the platform submodule pin.
+enclave-builder = { git = "https://git.caution.co/public/enclave-builder.git", rev = "55042697933d1097ae38bc317dc509fbbf1cfc7b" }
 
 # CLI-specific dependencies
 clap = { version = "4.5", features = ["derive", "env"] }
 serde_cbor = "0.11"
-authenticator = { version = "0.4", features = ["crypto_openssl"], default-features = false }
-dirs = "5.0"
-uuid = { version = "1.0", features = ["v4"] }
-rand = "0.8"
-url = "2.5"
+authenticator = { version = "0.5", features = ["crypto_openssl"], default-features = false }
 qrcode = "0.14"
-chrono = "0.4"
 rpassword = "7.3"
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+shlex = "1.3"
+zeroize = "1"
+indicatif = "0.17"
+semver = "1"
 
 # Attestation verification
-bootproof-sdk = { git = "https://git.distrust.co/public/bootproof.git" }
-coset = "0.3"
+bootproof-sdk = { git = "https://git.caution.co/public/bootproof.git", rev = "2590edb0f23cae6589bc73cc8324673023ac1deb" }
+coset = { version = "0.3", features = ["std"] }
+
+# Locksmith (shard sending)
+locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "ab0d2160017dc22860ef0968aa7883cd2c509d11" }
+keymaker-models = { git = "https://git.caution.co/public/locksmith.git", rev = "ab0d2160017dc22860ef0968aa7883cd2c509d11" }
+sequoia-openpgp = { version = "1" }
 
 # Archive handling
 flate2 = "1.0"
 tar = "0.4"
+caution-environment-heuristics = { version = "0.1.0", path = "crates/environment-heuristics" }
+caution-config = { version = "0.1.0", path = "crates/caution-config" }
+hcl-rs = { version = "0.19.7", features = ["perf"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[build-dependencies]
+caution-environment-heuristics = { version = "0.1.0", path = "crates/environment-heuristics" }
+serde_json = "1.0"
+
+[features]
+e2e-testing-unsafe = ["locksmith/unsafe-e2e"]
+
+[dev-dependencies]
+axum = "0.8"
+tower = "0.4"
+keyfork-shard = { version = "0.4", registry = "distrust", default-features = false, features = ["openpgp"] }

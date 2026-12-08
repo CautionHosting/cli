@@ -1,0 +1,38 @@
+# Quorum creation
+
+A quorum defines the holders and threshold required to unlock application
+secrets. Register holders' PGP keys or passkeys first. A holder with multiple
+passkeys still contributes one share. Choose a threshold no greater than the
+number of holders and review the selected identities before approval. Passkey
+holders need a passkey verified for quorum approval with PIN or biometrics. An
+existing passkey can be verified under Dashboard → Authentication → Verify for
+quorum approval. The bundle captures the credentials available at creation.
+
+From an initialized app checkout, for example:
+
+```sh
+caution secret init --holder alice=external-pgp --holder bob=webauthn \
+  --threshold 2
+```
+
+Use organization usernames or UUIDs for holder selection. `--pgp-key USER=KEY`
+selects a registered PGP key by registration UUID or full fingerprint when
+needed. Hosted creation can guide you through independently verifying service
+trust. An independently verified policy can instead be supplied with
+`--keymaker-pcr-policy <path>`. Do not take trusted measurements from the service
+being verified.
+
+A bundle can also be created in the dashboard under **Secrets → Create quorum
+bundle**. Download the complete bundle into `.caution/quorum-bundle.json` and
+include its matching independently verified policy in the app checkout. Keep
+that historical policy with the bundle, even if current service trust changes.
+Do not create another bundle merely to encrypt secrets. See [application secret setup](secrets-operations.md).
+
+If direct creation saved a bundle but upload failed, retry the existing artifact:
+
+```sh
+caution secret upload --bundle .caution/quorum-bundle.json
+```
+
+See [holder approval](share-recovery.md) for verification and share release, or
+[legacy V0 import](legacy-v0.md) for existing unversioned bundles.
