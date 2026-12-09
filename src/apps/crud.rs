@@ -21,6 +21,9 @@ use crate::prompt;
 use crate::resolve_local_build_command_from_dir;
 use crate::{ApiClient, App, CheckoutLink, CreateAppResponse, GetProtectedJsonError};
 
+#[path = "private_candidate.rs"]
+mod private_candidate;
+
 /// Extract a UUID-formatted resource ID from a Caution git remote URL.
 ///
 /// The API constructs git URLs as `git@hostname:<uuid>.git` (standard SSH) or
@@ -966,6 +969,13 @@ pub(crate) struct DeploymentView {
     instance_id: Option<String>,
     instance_type: Option<String>,
     pub(crate) public_ip: Option<String>,
+    #[serde(default)]
+    pub(crate) private_ip: Option<String>,
+    /// Candidate origin, or the stable private listener for a live deployment.
+    #[serde(default)]
+    pub(crate) endpoint: Option<String>,
+    #[serde(default)]
+    pub(crate) requires_client_verification: bool,
     created_at: String,
     error: Option<String>,
     /// The bundle hash `send-shard -d` checks the release bundle against.
@@ -982,6 +992,10 @@ pub(crate) struct DeploymentView {
 }
 
 impl DeploymentView {
+    fn is_private(&self) -> bool {
+        self.requires_client_verification || self.private_ip.is_some()
+    }
+
     fn is_debug(&self) -> bool {
         self.debug_mode == Some(true)
     }
@@ -1750,6 +1764,8 @@ fn deployment_detail_lines(deployment: &DeploymentView) -> Vec<String> {
         ("Subject", &deployment.commit_subject),
         ("Pushed ref", &deployment.pushed_ref),
         ("Public IP", &public_ip),
+        ("Private IP", &deployment.private_ip),
+        ("Endpoint", &deployment.endpoint),
         ("Instance", &deployment.instance_id),
         ("Instance type", &deployment.instance_type),
         ("Cleanup", &deployment.cleanup),
@@ -1757,6 +1773,12 @@ fn deployment_detail_lines(deployment: &DeploymentView) -> Vec<String> {
         if let Some(value) = value {
             lines.push(format!("  {label}: {value}"));
         }
+    }
+    if deployment.is_private() {
+        lines.push(format!(
+            "  Verification: run caution verify -d {} from an authorized verifier in the VPC",
+            deployment.id
+        ));
     }
     if deployment.is_debug() {
         lines.push("  Debug mode: enabled".to_string());
@@ -1802,6 +1824,8 @@ fn git_head() -> Result<String, GitHeadError> {
 /// has an underlying cause.
 #[derive(Debug, thiserror::Error, CtxError)]
 enum VerifyTargetError {
+    #[error("Deployment {id} has an invalid private candidate endpoint [{location}]")]
+    InvalidPrivateEndpoint { id: String, location: Location },
     #[error("Deployment {id} has no reachable endpoint (status: {status}) [{location}]")]
     NoEndpoint {
         id: String,
@@ -1837,6 +1861,7 @@ pub(crate) struct DeploymentVerifyTarget {
     pub(crate) trust_path: PathBuf,
     /// Not the live deployment: the app's domain points at the live one.
     pub(crate) candidate: bool,
+    pub(crate) expected_source_commit: Option<String>,
 }
 
 /// Where to verify `deployment` and where to keep its trust. `head` is the
@@ -1844,17 +1869,60 @@ pub(crate) struct DeploymentVerifyTarget {
 /// matches the deployment's measurements at the commit it was built from. The
 /// trust file is named by `deployment.id`, which [`fetch_deployment`] makes the
 /// ID that was asked for.
+#[tracing::instrument(skip_all, err)]
 fn verify_target(
     deployment: &DeploymentView,
     head: Option<&str>,
 ) -> Result<DeploymentVerifyTarget, VerifyTargetError> {
-    let Some(ip) = deployment.public_ip.as_deref().filter(|ip| !ip.is_empty()) else {
-        return Err(VerifyTargetError::NoEndpoint {
+    let no_endpoint = || VerifyTargetError::NoEndpoint {
+        id: deployment.id.clone(),
+        status: deployment.status.clone(),
+        location: std::panic::Location::caller(),
+        source: None,
+    };
+    let attestation_url = if deployment.is_private() {
+        let invalid = || VerifyTargetError::InvalidPrivateEndpoint {
             id: deployment.id.clone(),
-            status: deployment.status.clone(),
             location: std::panic::Location::caller(),
-            source: None,
-        });
+        };
+        let origin = match deployment.private_ip.as_deref().filter(|ip| !ip.is_empty()) {
+            Some(ip) => {
+                let ip: std::net::Ipv4Addr = ip.parse().map_err(|_| invalid())?;
+                format!("http://{ip}")
+            }
+            None => {
+                let endpoint = deployment
+                    .endpoint
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(no_endpoint)?;
+                if endpoint.contains("://") {
+                    endpoint.to_string()
+                } else {
+                    format!("http://{endpoint}")
+                }
+            }
+        };
+        let mut url = reqwest::Url::parse(&origin).map_err(|_| invalid())?;
+        if url.scheme() != "http"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !matches!(url.path(), "/" | "/attestation")
+        {
+            return Err(invalid());
+        }
+        url.set_path("/attestation");
+        url.to_string()
+    } else {
+        let ip = deployment
+            .public_ip
+            .as_deref()
+            .filter(|ip| !ip.is_empty())
+            .ok_or_else(no_endpoint)?;
+        format!("http://{ip}/attestation")
     };
     if let (Some(head), Some(commit_sha)) = (head, deployment.commit_sha.as_deref())
         && !head.eq_ignore_ascii_case(commit_sha)
@@ -1868,9 +1936,14 @@ fn verify_target(
         });
     }
     Ok(DeploymentVerifyTarget {
-        attestation_url: format!("http://{ip}/attestation"),
+        attestation_url,
         trust_path: crate::verify::trusted_hashes_path(Some(&deployment.id)),
         candidate: deployment.role != "live",
+        expected_source_commit: if deployment.is_private() {
+            deployment.commit_sha.clone()
+        } else {
+            None
+        },
     })
 }
 
@@ -1907,6 +1980,7 @@ pub(crate) enum PrepareDeploymentVerifyError {
 
 /// `verify -d`: resolves the deployment's current endpoint (a candidate's IP
 /// changes on stop/start, so it is read now) and checks the checkout.
+#[tracing::instrument(skip_all, err)]
 pub(crate) async fn prepare_deployment_verify(
     client: &ApiClient,
     deployment: &str,
@@ -1927,14 +2001,32 @@ pub(crate) async fn prepare_deployment_verify(
         "Verifying deployment {} ({}) at {}",
         deployment.id,
         deployment.role,
-        deployment.public_ip.as_deref().unwrap_or_default()
+        if deployment.is_private() {
+            target.attestation_url.as_str()
+        } else {
+            deployment.public_ip.as_deref().unwrap_or_default()
+        }
     ));
+    if deployment.is_private() {
+        output::status(
+            "Private candidate: run from inside the VPC with a configured verifier security group. Private v1 uses STEVE, not TLS.",
+        );
+    }
     Ok(target)
 }
 
 /// Failure modes for [`switch`].
 #[derive(Debug, thiserror::Error, CtxError)]
 pub(crate) enum SwitchError {
+    #[error(
+        "private candidate verification failed; run from the target commit inside the VPC with a configured verifier security group [{location}]"
+    )]
+    PrivateVerification {
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
     #[error("failed to fetch the deployment [{location}]")]
     FetchDeployment {
         #[location]
@@ -2011,7 +2103,9 @@ pub(crate) enum SwitchError {
 #[derive(Debug, Deserialize)]
 struct SwitchResponse {
     live_deployment_id: String,
-    stable_ip: String,
+    stable_ip: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
     #[serde(default)]
     tls_after_switch: bool,
 }
@@ -2040,18 +2134,47 @@ fn switch_confirmation_lines(app: &App, target: &DeploymentView) -> Vec<String> 
     if target.is_debug() {
         lines.push("  Debug mode: enabled on the target".to_string());
     }
-    lines.push(format!(
-        "  Stable IP: {}",
-        app.public_ip.as_deref().unwrap_or("none yet")
-    ));
+    if target.is_private() {
+        lines.push("  Private ingress: candidate health and cryptographic attestation must pass from inside the VPC before promotion.".to_string());
+    } else {
+        lines.push(format!(
+            "  Stable IP: {}",
+            app.public_ip.as_deref().unwrap_or("none yet")
+        ));
+    }
     lines.push("  The previous deployment stays running and billable.".to_string());
     lines
 }
 
-/// `apps switch -d`: moves the app's stable IP to the deployment, signed with
+/// Follow-up guidance after a successful switch, without promising routing readiness.
+fn switch_completion_lines(switched: &SwitchResponse, private: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(endpoint) = &switched.endpoint {
+        lines.push(format!("Endpoint: {endpoint}"));
+    } else if let Some(ip) = &switched.stable_ip {
+        lines.push(format!("Stable IP: {ip}"));
+    }
+    if private {
+        lines.push("Private routing may take a few minutes to converge.".to_string());
+        lines.push(format!(
+            "Run pinned verification before relying on new measurements: caution verify -d {}",
+            switched.live_deployment_id
+        ));
+    }
+    if switched.tls_after_switch {
+        lines.push(format!(
+            "Complete TLS checks once issued: caution verify -d {}",
+            switched.live_deployment_id
+        ));
+    }
+    lines
+}
+
+/// `apps switch -d`: promotes the app's IP or private listener target, signed with
 /// a passkey. The deployment and the app's live deployment are read afresh on
 /// every run: the request names the live deployment it was confirmed against,
 /// and the API refuses it if that changed.
+#[tracing::instrument(skip_all, err)]
 pub(crate) async fn switch(
     client: &ApiClient,
     app: Option<String>,
@@ -2084,8 +2207,12 @@ pub(crate) async fn switch(
     }
     if !force {
         output::status("");
-        let confirmed = prompt::confirm("Confirm you verified and tested this deployment [y/N] ")
-            .with_context(Ctx::confirm())?;
+        let question = if target.is_private() {
+            "Verify the private candidate and promote only after checks pass [y/N] "
+        } else {
+            "Confirm you verified and tested this deployment [y/N] "
+        };
+        let confirmed = prompt::confirm(question).with_context(Ctx::confirm())?;
         if !confirmed {
             output::status("Aborted.");
             return Ok(());
@@ -2096,14 +2223,22 @@ pub(crate) async fn switch(
         .ensure_authenticated()
         .await
         .with_context(Ctx::ensure_authenticated())?;
-    // Only a TLS-after-switch target signs the acknowledgement, so every other
-    // switch body stays unchanged.
+    if target.is_private() {
+        private_candidate::verify(client, &target)
+            .await
+            .with_context(Ctx::private_verification())?;
+    }
+
+    // Additional acknowledgements are opt-in; public switch bodies stay unchanged.
     let mut switch_body = serde_json::json!({
         "expected_live_deployment_id": app.live_deployment_id,
         "acknowledged_verification": true,
     });
     if target.tls_after_switch {
         switch_body["acknowledged_tls_pending"] = true.into();
+    }
+    if target.is_private() {
+        switch_body["verified_candidate"] = true.into();
     }
     // The `/api` prefix is part of the request path; the signing challenge
     // strips it.
@@ -2134,12 +2269,8 @@ pub(crate) async fn switch(
         "Deployment {} is now live",
         switched.live_deployment_id
     ));
-    output::status(format!("Stable IP: {}", switched.stable_ip));
-    if switched.tls_after_switch {
-        output::status(format!(
-            "Complete TLS checks once issued: caution verify -d {}",
-            switched.live_deployment_id
-        ));
+    for line in switch_completion_lines(&switched, target.is_private()) {
+        output::status(line);
     }
     Ok(())
 }
@@ -2583,11 +2714,11 @@ pub(crate) async fn try_relink(
 mod tests {
     use super::{
         DeploymentView, DestroyDeploymentError, HistoryEntry, Selector, SelectorError,
-        VerifyTargetError, api_error_text, bare_target_allowed, canonical_id,
+        SwitchResponse, VerifyTargetError, api_error_text, bare_target_allowed, canonical_id,
         deployment_detail_lines, deployment_rows, destroy_deployment,
         extract_resource_id_from_git_url, fetch_deployment, history_line, parse_selector,
         prepare_deployment_verify, rename, resolve_prefix, role_label, short_sha, switch,
-        switch_confirmation_lines, verify_target,
+        switch_completion_lines, switch_confirmation_lines, verify_target,
     };
     use super::{app_is_active, app_list_row, destroy_causes_downtime, render_table, state_label};
     use crate::{ApiClient, App};
@@ -2600,6 +2731,57 @@ mod tests {
 
     fn app(value: serde_json::Value) -> App {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn private_switch_output_requires_pinned_verification_after_routing_converges() {
+        let switched = SwitchResponse {
+            live_deployment_id: DEPLOYMENT.to_string(),
+            stable_ip: None,
+            endpoint: Some("https://service.internal".to_string()),
+            tls_after_switch: false,
+        };
+        assert_eq!(
+            switch_completion_lines(&switched, true),
+            vec![
+                "Endpoint: https://service.internal".to_string(),
+                "Private routing may take a few minutes to converge.".to_string(),
+                format!(
+                    "Run pinned verification before relying on new measurements: caution verify -d {DEPLOYMENT}"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn public_switch_output_is_unchanged() {
+        let mut switched = SwitchResponse {
+            live_deployment_id: DEPLOYMENT.to_string(),
+            stable_ip: Some("198.51.100.42".to_string()),
+            endpoint: None,
+            tls_after_switch: false,
+        };
+        assert_eq!(
+            switch_completion_lines(&switched, false),
+            ["Stable IP: 198.51.100.42"]
+        );
+        switched.endpoint = Some("https://service.example.com".to_string());
+        assert_eq!(
+            switch_completion_lines(&switched, false),
+            ["Endpoint: https://service.example.com"]
+        );
+        switched.tls_after_switch = true;
+        assert_eq!(
+            switch_completion_lines(&switched, false),
+            vec![
+                "Endpoint: https://service.example.com".to_string(),
+                format!("Complete TLS checks once issued: caution verify -d {DEPLOYMENT}"),
+            ]
+        );
+        switched.endpoint = None;
+        switched.stable_ip = None;
+        switched.tls_after_switch = false;
+        assert!(switch_completion_lines(&switched, false).is_empty());
     }
 
     #[test]
@@ -3024,6 +3206,70 @@ mod tests {
     }
 
     #[test]
+    fn private_verification_prefers_candidate_ip_and_never_public_ip() {
+        let mut deployment = deployment(Some("203.0.113.9"), Some("abc123"));
+        deployment.private_ip = Some("10.0.1.7".to_string());
+        deployment.endpoint = Some("internal-live.example.com".to_string());
+        deployment.requires_client_verification = true;
+        let target = verify_target(&deployment, Some("abc123")).unwrap();
+        assert_eq!(target.attestation_url, "http://10.0.1.7/attestation");
+        assert_eq!(target.expected_source_commit.as_deref(), Some("abc123"));
+        assert_eq!(
+            target.trust_path,
+            crate::verify::trusted_hashes_path(Some(DEPLOYMENT))
+        );
+        assert!(target.candidate);
+        assert!(verify_target(&deployment, Some("other-commit")).is_err());
+        deployment.private_ip = None;
+        deployment.endpoint = Some("http://candidate.internal:8080".to_string());
+        assert_eq!(
+            verify_target(&deployment, None).unwrap().attestation_url,
+            "http://candidate.internal:8080/attestation"
+        );
+        deployment.endpoint = None;
+        assert!(matches!(
+            verify_target(&deployment, None),
+            Err(VerifyTargetError::NoEndpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn private_verification_rejects_unsafe_endpoint_forms() {
+        let mut deployment = deployment(None, Some("abc123"));
+        deployment.requires_client_verification = true;
+        for endpoint in [
+            "https://candidate.internal",
+            "http://user:pass@candidate.internal",
+            "http://candidate.internal/other",
+            "http://candidate.internal/?target=other",
+            "http://candidate.internal/#fragment",
+            "file:///tmp/attestation",
+        ] {
+            deployment.endpoint = Some(endpoint.to_string());
+            assert!(
+                matches!(
+                    verify_target(&deployment, None),
+                    Err(VerifyTargetError::InvalidPrivateEndpoint { .. })
+                ),
+                "{endpoint}"
+            );
+        }
+        deployment.private_ip = Some("10.0.1.7/other".to_string());
+        assert!(verify_target(&deployment, None).is_err());
+    }
+
+    #[test]
+    fn private_deployment_details_explain_the_vpc_verification_requirement() {
+        let mut deployment = deployment(None, None);
+        deployment.private_ip = Some("10.0.1.7".to_string());
+        deployment.requires_client_verification = true;
+        let lines = deployment_detail_lines(&deployment).join("\n");
+        assert!(lines.contains("Private IP: 10.0.1.7"));
+        assert!(lines.contains("verifier in the VPC"));
+        assert!(!lines.contains("Public IP:"));
+    }
+
+    #[test]
     fn verification_needs_an_endpoint() {
         for ip in [None, Some("")] {
             let error = verify_target(&deployment(ip, Some("abc123")), None)
@@ -3198,7 +3444,7 @@ mod tests {
     }
 
     /// A logged-in client for the server at `url`, linked to `linked_app`.
-    fn client(url: &str, dir: &Path, linked_app: Option<&str>) -> ApiClient {
+    pub(super) fn client(url: &str, dir: &Path, linked_app: Option<&str>) -> ApiClient {
         let endpoint = url::Url::parse(url).unwrap();
         let address =
             std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port().unwrap()));
@@ -3550,6 +3796,35 @@ mod tests {
         );
         assert_eq!(target.attestation_url, "http://203.0.113.9/attestation");
         assert!(target.candidate);
+    }
+
+    #[tokio::test]
+    async fn force_cannot_skip_private_verification_or_request_a_signature_on_failure() {
+        let dir = tempdir().unwrap();
+        let (url, requests) = serve(|method, path| match (method, path) {
+            ("GET", p) if p.starts_with("/api/deployments/") => (200, serde_json::json!({
+                "id": DEPLOYMENT, "app_id": APP, "role": "candidate", "status": "running",
+                "requires_client_verification": true, "private_ip": "10.0.1.7",
+                "created_at": "2026-10-12T00:00:00Z"
+            }).to_string()),
+            ("GET", _) => (200, serde_json::json!({
+                "id": APP, "state": "running", "provider_resource_id": "i-0123", "live_deployment_id": LIVE
+            }).to_string()),
+            _ => panic!("private verification failure must not request a switch signature"),
+        }).await;
+        let client = client(&url, dir.path(), None);
+        let error = switch(&client, None, DEPLOYMENT, true).await.unwrap_err();
+        assert!(matches!(
+            error,
+            super::SwitchError::PrivateVerification { .. }
+        ));
+        assert_eq!(
+            request_lines(&requests),
+            [
+                format!("GET /api/deployments/{DEPLOYMENT} HTTP/1.1"),
+                format!("GET /api/resources/{APP} HTTP/1.1")
+            ]
+        );
     }
 
     #[tokio::test]

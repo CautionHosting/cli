@@ -41,7 +41,7 @@ pub(crate) use shared::retire_environment;
 /// newer or older `:latest` can never run against this CLI's handoff schema.
 /// Release order: publish the image, update this digest, bump the CLI version.
 const BYOC_PROVISIONER_IMAGE: &str = "git.caution.co/public/caution-managed-on-prem-aws-provisioner@sha256:302796884c69aa6fcfc985e6b9c825f26bddaaf66c2c3f78f31f3c5d8ac79748";
-/// Legacy `--local` runs a locally built provisioner, tagged with this name by
+/// `--local` runs a locally built provisioner, tagged with this name by
 /// `make prepare-byoc-provisioner`, instead of pulling the pinned image.
 const BYOC_PROVISIONER_LOCAL_IMAGE: &str =
     "git.caution.co/public/caution-managed-on-prem-aws-provisioner:latest";
@@ -649,6 +649,7 @@ pub(crate) struct VpcSelection {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ByocInitOptions {
     pub(crate) local: bool,
+    pub(crate) private_network: bool,
     pub(crate) vpc: VpcSelection,
     pub(crate) yes: bool,
     pub(crate) share_with: Option<uuid::Uuid>,
@@ -682,7 +683,7 @@ pub(crate) async fn init(
         .with_context(Ctx::inspect_checkout_link())?;
 
     if bring_your_own_cloud
-        && shared::uses_v2(client, config_path.as_deref(), &byoc)
+        && shared::uses_v2(client, Path::new("."), config_path.as_deref(), &byoc)
             .with_context(Ctx::init_byoc_interactive())?
     {
         return shared::init(
@@ -1221,6 +1222,7 @@ async fn init_byoc_interactive(
         yes,
         share_with: _,
         environment: _,
+        private_network: _,
     } = byoc;
 
     output::status("\n╔══════════════════════════════════════════════════════════════════╗");

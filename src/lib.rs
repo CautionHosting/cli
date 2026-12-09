@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2025 Caution SEZC
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 
+#![recursion_limit = "256"]
 // The `CtxError` derive generates a `{Error}Ctx` mirror type per error enum;
 // the generated struct initializations trip `redundant_field_names`, and the
 // lint cannot be placed on the generated items themselves.
@@ -481,15 +482,21 @@ enum Commands {
         #[arg(
             long,
             requires = "bring_your_own_cloud",
-            help = "Legacy provisioner option, unsupported for shared BYOC v2"
+            help = "Use the local provisioner image (legacy or explicit private shared onboarding)"
         )]
         local: bool,
         #[arg(
             long,
             requires = "bring_your_own_cloud",
+            help = "Use private shared-v2 placement from a complete caution.hcl private_ingress (also inferred when present)"
+        )]
+        private_network: bool,
+        #[arg(
+            long,
+            requires = "bring_your_own_cloud",
             conflicts_with = "config",
             value_parser = parse_vpc_id,
-            help = "Legacy VPC selection, unsupported in v2. Import a schema-v1 handoff with --config"
+            help = "Existing VPC (legacy by default; shared v2 with --private-network or caution.hcl private_ingress)"
         )]
         vpc_id: Option<String>,
         #[arg(
@@ -498,20 +505,18 @@ enum Commands {
             conflicts_with = "config",
             value_delimiter = ',',
             value_parser = parse_subnet_id,
-            help = "Legacy subnet selection, unsupported in v2. Import a schema-v1 handoff with --config"
+            help = "Existing subnet IDs (required for private shared onboarding)"
         )]
         subnet_ids: Option<Vec<String>>,
         #[arg(
             long,
             requires = "bring_your_own_cloud",
-            conflicts_with_all = ["local", "vpc_id", "subnet_ids"],
             help = "Share the VPC and subnets of an existing app in your organization"
         )]
         share_with: Option<uuid::Uuid>,
         #[arg(
             long,
             requires = "bring_your_own_cloud",
-            conflicts_with_all = ["local", "vpc_id", "subnet_ids"],
             help = "Select a registered shared BYOC environment (also selects v2 encrypted import)"
         )]
         byoc_environment: Option<uuid::Uuid>,
@@ -1025,6 +1030,9 @@ pub struct App {
     #[serde(default)]
     pub dns_error: Option<String>,
     pub configuration: Option<serde_json::Value>,
+    /// Authoritative ingress mode when supplied by the API. Older servers omit it.
+    #[serde(default)]
+    pub private_ingress: Option<bool>,
     #[serde(default)]
     pub git_url: String,
     #[serde(default)]
@@ -4100,6 +4108,7 @@ pub async fn run() -> Result<(), RunError> {
             yes,
             share_with,
             byoc_environment,
+            private_network,
         } => {
             if bring_your_own_cloud && platform != "aws" {
                 return Err(RunError::ArgValidation {
@@ -4114,6 +4123,7 @@ pub async fn run() -> Result<(), RunError> {
                 region,
                 byoc::ByocInitOptions {
                     local,
+                    private_network,
                     vpc: byoc::VpcSelection { vpc_id, subnet_ids },
                     yes,
                     share_with,
@@ -4160,30 +4170,55 @@ pub async fn run() -> Result<(), RunError> {
                 service_trust::run(&client, service, no_cache)
                     .await
                     .with_context(Ctx::command_dispatch())?;
+            } else if let Some(selector) = deployment.as_deref()
+                && verify::try_private_deployment(
+                    &client,
+                    selector,
+                    no_cache,
+                    from_tarball.is_some()
+                        || app_source_url.is_some()
+                        || pcrs.is_some()
+                        || inspect_attestation,
+                )
+                .await
+                .with_context(Ctx::command_dispatch())?
+            {
+                // A private selection has completed the strict result-bearing gate.
             } else {
-                let (attestation_url, trust_path, candidate) = match deployment {
-                    Some(deployment) => {
-                        // Only a verification that rebuilds from this checkout
-                        // needs the checkout to be at the deployment's commit.
-                        let rebuilds_checkout = from_tarball.is_none()
-                            && app_source_url.is_none()
-                            && pcrs.is_none()
-                            && !inspect_attestation;
-                        let target = apps::crud::prepare_deployment_verify(
-                            &client,
-                            &deployment,
-                            rebuilds_checkout,
-                        )
-                        .await
-                        .with_context(Ctx::command_dispatch())?;
-                        (
-                            Some(target.attestation_url),
-                            target.trust_path,
-                            target.candidate,
-                        )
-                    }
-                    None => (attestation_url, verify::trusted_hashes_path(None), false),
-                };
+                let (attestation_url, trust_path, candidate, expected_source_commit) =
+                    match deployment {
+                        Some(deployment) => {
+                            // Only a verification that rebuilds from this checkout
+                            // needs the checkout to be at the deployment's commit.
+                            let rebuilds_checkout = from_tarball.is_none()
+                                && app_source_url.is_none()
+                                && pcrs.is_none()
+                                && !inspect_attestation;
+                            let target = apps::crud::prepare_deployment_verify(
+                                &client,
+                                &deployment,
+                                rebuilds_checkout,
+                            )
+                            .await
+                            .with_context(Ctx::command_dispatch())?;
+                            (
+                                Some(target.attestation_url),
+                                target.trust_path,
+                                target.candidate,
+                                if rebuilds_checkout {
+                                    target.expected_source_commit
+                                } else {
+                                    None
+                                },
+                            )
+                        }
+                        None => (
+                            attestation_url,
+                            verify::trusted_hashes_path(None),
+                            false,
+                            None,
+                        ),
+                    };
                 verify::verify(
                     &client,
                     attestation_url,
@@ -4196,6 +4231,7 @@ pub async fn run() -> Result<(), RunError> {
                     inspect_attestation,
                     trust_path,
                     candidate,
+                    expected_source_commit.as_deref(),
                 )
                 .await
                 .with_context(Ctx::command_dispatch())?;

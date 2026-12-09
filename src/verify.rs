@@ -171,6 +171,7 @@ pub(crate) struct TlsExpectation {
 struct ReproductionResult {
     pcrs: enclave_builder::PcrValues,
     tls: Option<TlsExpectation>,
+    private_ingress: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -408,6 +409,12 @@ pub(crate) fn tls_expectation_from_config(
         },
     )?;
     Ok(Some(TlsExpectation { domain }))
+}
+
+#[tracing::instrument(skip_all)]
+fn private_ingress_from_config(config: &caution_config::ConfigurationFile) -> bool {
+    matches!(config.caution.as_ref().and_then(|c| c.provider.as_ref()),
+        Some(caution_config::Provider::Aws(aws)) if aws.private_ingress.is_some())
 }
 
 #[derive(Debug, thiserror::Error, CtxError)]
@@ -1673,6 +1680,10 @@ async fn build_and_get_pcrs(
         .transpose()
         .with_context(Ctx::tls_expectation())?
         .flatten();
+    let private_ingress = measured_config
+        .as_ref()
+        .is_some_and(private_ingress_from_config);
+
     let cache_key = match measured_config.as_ref() {
         Some(cfg) => {
             let e2e_config = cfg
@@ -1718,6 +1729,7 @@ async fn build_and_get_pcrs(
         return Ok(ReproductionResult {
             pcrs: cached.pcrs,
             tls,
+            private_ingress,
         });
     }
 
@@ -2024,6 +2036,7 @@ async fn build_and_get_pcrs(
     Ok(ReproductionResult {
         pcrs: deployment.pcrs,
         tls,
+        private_ingress,
     })
 }
 
@@ -2308,6 +2321,37 @@ fn check_hosted_tls(hosted: bool, tls: &TlsVerification) -> Result<(), VerifyErr
 
 #[derive(Debug, thiserror::Error, CtxError)]
 pub(crate) enum VerifyError {
+    #[error("failed to fetch the selected private deployment [{location}]")]
+    FetchPrivateDeployment {
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+    #[error("private deployment verification rejected: {reason} [{location}]")]
+    PrivateSelection {
+        reason: &'static str,
+        location: Location,
+    },
+    #[error("private candidate health request failed [{location}]")]
+    CandidateHealth {
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+    #[error("private candidate health returned {status} [{location}]")]
+    CandidateHealthStatus {
+        status: reqwest::StatusCode,
+        location: Location,
+    },
+    #[error(
+        "candidate manifest source does not match the selected deployment commit {expected} [{location}]"
+    )]
+    CandidateSourceMismatch {
+        expected: String,
+        location: Location,
+    },
     #[error("hosted service verification failed [{location}]")]
     HostedService {
         #[location]
@@ -2560,6 +2604,22 @@ pub(crate) enum VerifyError {
     },
 }
 
+#[tracing::instrument(skip_all, err)]
+fn pinned_candidate_commit<'a>(
+    expected: Option<&'a str>,
+    manifest: Option<&'a str>,
+) -> Result<Option<&'a str>, VerifyError> {
+    if let (Some(expected), Some(manifest)) = (expected, manifest)
+        && !expected.eq_ignore_ascii_case(manifest)
+    {
+        return Err(VerifyError::CandidateSourceMismatch {
+            expected: expected.to_string(),
+            location: std::panic::Location::caller(),
+        });
+    }
+    Ok(expected.or(manifest))
+}
+
 pub(crate) struct VerifiedImage {
     pub(crate) pcrs: attestation::AttestationPcrs,
     pub(crate) verified_at: String,
@@ -2568,6 +2628,7 @@ pub(crate) struct VerifiedImage {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, err)]
 pub(crate) async fn verify(
     client: &ApiClient,
     attestation_url: Option<String>,
@@ -2580,6 +2641,7 @@ pub(crate) async fn verify(
     inspect_attestation: bool,
     trust_path: PathBuf,
     candidate: bool,
+    expected_source_commit: Option<&str>,
 ) -> Result<(), VerifyError> {
     use VerifyErrorCtx as Ctx;
     if let Some(image) = verify_result(
@@ -2594,6 +2656,8 @@ pub(crate) async fn verify(
         inspect_attestation,
         false,
         candidate,
+        expected_source_commit,
+        false,
     )
     .await?
     {
@@ -2617,6 +2681,143 @@ pub(crate) async fn verify(
     Ok(())
 }
 
+#[tracing::instrument(skip_all, err)]
+fn private_deployment_identity(
+    deployment: &crate::apps::crud::DeploymentView,
+) -> Result<(std::net::Ipv4Addr, &str), VerifyError> {
+    let ip = deployment
+        .private_ip
+        .as_deref()
+        .and_then(|ip| ip.parse().ok())
+        .ok_or_else(|| VerifyError::PrivateSelection {
+            reason: "selected deployment has no numeric private IPv4; no public/NLB fallback",
+            location: std::panic::Location::caller(),
+        })?;
+    let commit = deployment
+        .commit_sha
+        .as_deref()
+        .filter(|commit| {
+            matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| VerifyError::PrivateSelection {
+            reason: "selected deployment has no pinned source commit",
+            location: std::panic::Location::caller(),
+        })?;
+    if deployment.tls_after_switch {
+        return Err(VerifyError::PrivateSelection {
+            reason: "private ingress requires STEVE, not deferred TLS issuance",
+            location: std::panic::Location::caller(),
+        });
+    }
+    Ok((ip, commit))
+}
+
+#[tracing::instrument(skip_all, err)]
+fn validate_private_pcrs(pcrs: &enclave_builder::PcrValues) -> Result<(), VerifyError> {
+    for pcr in [&pcrs.pcr0, &pcrs.pcr1, &pcrs.pcr2] {
+        if pcr.len() != 96
+            || !pcr
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            || pcr.bytes().all(|byte| byte == b'0')
+        {
+            return Err(VerifyError::PrivateSelection {
+                reason: "expected PCR0/1/2 must be non-debug SHA384 measurements",
+                location: std::panic::Location::caller(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns false only for public deployments, which retain the public verifier.
+#[tracing::instrument(skip_all, err)]
+pub(crate) async fn try_private_deployment(
+    client: &ApiClient,
+    selector: &str,
+    no_cache: bool,
+    source_options: bool,
+) -> Result<bool, VerifyError> {
+    use VerifyErrorCtx as Ctx;
+    let deployment = crate::apps::crud::fetch_deployment(client, None, selector, false)
+        .await
+        .with_context(Ctx::fetch_private_deployment())?;
+    if !deployment.requires_client_verification && deployment.private_ip.is_none() {
+        return Ok(false);
+    }
+    if source_options {
+        return Err(VerifyError::PrivateSelection {
+            reason: "private deployment verification requires selected local source; --pcrs/inspection/source overrides are not a full private gate",
+            location: std::panic::Location::caller(),
+        });
+    }
+    verify_private_deployment(client, &deployment, no_cache).await?;
+    Ok(true)
+}
+
+/// Require health and fresh Nitro evidence matching the selected source before promotion.
+/// HTTP carries only health/attestation requests; application clients must use STEVE.
+#[tracing::instrument(skip_all, err)]
+pub(crate) async fn verify_private_deployment(
+    client: &ApiClient,
+    deployment: &crate::apps::crud::DeploymentView,
+    no_cache: bool,
+) -> Result<(), VerifyError> {
+    use VerifyErrorCtx as Ctx;
+    let (ip, commit) = private_deployment_identity(deployment)?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .with_context(Ctx::build_attestation_client())?;
+    let status = http
+        .get(format!("http://{ip}/.well-known/caution/health"))
+        .send()
+        .await
+        .with_context(Ctx::candidate_health())?
+        .status();
+    if !status.is_success() {
+        return Err(VerifyError::CandidateHealthStatus {
+            status,
+            location: std::panic::Location::caller(),
+        });
+    }
+    let image = verify_result(
+        client,
+        Some(format!("http://{ip}/attestation")),
+        false,
+        None,
+        None,
+        None,
+        no_cache,
+        false,
+        false,
+        false,
+        deployment.role != "live",
+        Some(commit),
+        true,
+    )
+    .await?
+    .ok_or_else(|| VerifyError::PrivateSelection {
+        reason: "inspection is not verification",
+        location: std::panic::Location::caller(),
+    })?;
+    let trusted = TrustedHashes {
+        pcr0: &image.pcrs.pcr0,
+        pcr1: &image.pcrs.pcr1,
+        pcr2: &image.pcrs.pcr2,
+        verified_at: image.verified_at,
+        tls: image.tls,
+    };
+    let trust_path = trusted_hashes_path(Some(&deployment.id));
+    ensure_state_dirs(Path::new(""), &trust_path).with_context(Ctx::ensure_state_dirs())?;
+    persist_trusted_hashes(&trust_path, &trusted).with_context(Ctx::persist_trusted_hashes())?;
+    output::status(format_args!("Trusted state: {}", trust_path.display()));
+    Ok(())
+}
+
 pub(crate) async fn verify_service(
     client: &ApiClient,
     endpoint: &str,
@@ -2635,12 +2836,15 @@ pub(crate) async fn verify_service(
         false,
         true,
         false,
+        None,
+        false,
     )
     .await?;
     Ok(image.expect("verification without inspection returns verified measurements"))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[tracing::instrument(skip_all, err)]
 async fn verify_result(
     client: &ApiClient,
     attestation_url_opt: Option<String>,
@@ -2653,6 +2857,8 @@ async fn verify_result(
     inspect_attestation: bool,
     hosted: bool,
     candidate: bool,
+    expected_source_commit: Option<&str>,
+    require_private: bool,
 ) -> Result<Option<VerifiedImage>, VerifyError> {
     use VerifyErrorCtx as Ctx;
 
@@ -2696,10 +2902,14 @@ async fn verify_result(
     // Bound the challenge/response: a reachable-but-unresponsive enclave must
     // not hang verify indefinitely. The connect phase is already bounded by
     // the client's connect_timeout; this caps the whole request.
-    let attestation_client = reqwest::Client::builder()
+    let mut attestation_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .tls_info(true)
+        .tls_info(true);
+    if require_private {
+        attestation_client = attestation_client.no_proxy();
+    }
+    let attestation_client = attestation_client
         .build()
         .with_context(Ctx::build_attestation_client())?;
     let response = attestation_client
@@ -2903,6 +3113,7 @@ async fn verify_result(
         ReproductionResult {
             pcrs: read_pcrs_from_file(&pcrs_path).with_context(Ctx::read_pcrs_from_file())?,
             tls: None,
+            private_ingress: false,
         }
     } else if let Some(ref tarball_path) = from_tarball {
         output::status(format!(
@@ -2952,6 +3163,7 @@ async fn verify_result(
             .and_then(|manifest| manifest.app_source.as_ref())
             .map(|source| source.commit.trim())
             .filter(|commit| !commit.is_empty());
+        let manifest_commit = pinned_candidate_commit(expected_source_commit, manifest_commit)?;
         if let Some(commit) = manifest_commit {
             if !hosted_source::commit_valid(commit) {
                 return Err(VerifyError::UnsafeManifestCommit {
@@ -2959,9 +3171,15 @@ async fn verify_result(
                     location: std::panic::Location::caller(),
                 });
             }
-            output::status(format!(
-                "\nBuilding local source at manifest commit: {commit}"
-            ));
+            if expected_source_commit.is_some() {
+                output::status(format!(
+                    "\nBuilding local source at selected deployment commit: {commit}"
+                ));
+            } else {
+                output::status(format!(
+                    "\nBuilding local source at manifest commit: {commit}"
+                ));
+            }
         } else {
             output::status("\nBuilding local source at HEAD (manifest has no app commit)");
         }
@@ -2976,7 +3194,17 @@ async fn verify_result(
     let ReproductionResult {
         pcrs: expected_pcrs,
         tls: expected_tls,
+        private_ingress,
     } = reproduction;
+    if private_ingress {
+        validate_private_pcrs(&expected_pcrs)?;
+    }
+    if require_private && !private_ingress {
+        return Err(VerifyError::VerificationFailed {
+            details: "selected source does not enable private_ingress".to_owned(),
+            location: std::panic::Location::caller(),
+        });
+    }
 
     output::status("\nExpected PCR values:");
     output::status(format!("  PCR0: {}", expected_pcrs.pcr0));
@@ -3015,7 +3243,7 @@ async fn verify_result(
     ]
     .into_iter()
     .collect();
-    if hosted {
+    if hosted || expected_source_commit.is_some() || private_ingress {
         // Reproduction can be slow: issue a new challenge only after it finishes.
         use rand::RngCore;
         rand::thread_rng().fill_bytes(&mut nonce);
@@ -3165,6 +3393,7 @@ enum BuildLocalDockerImageError {
     },
 }
 
+#[tracing::instrument(skip_all, err)]
 async fn build_local_docker_image(
     client: &ApiClient,
     no_cache: bool,
@@ -3589,6 +3818,7 @@ fn read_image_build_config(
     Ok(config)
 }
 
+#[tracing::instrument(skip_all, err)]
 async fn build_docker_image_from_dir(
     client: &ApiClient,
     work_dir: &std::path::Path,
@@ -4707,7 +4937,101 @@ async fn download_and_extract_app_source_with_git_fallback(
 mod tests {
     use super::*;
 
+    #[test]
+    fn private_candidate_reproduction_cannot_follow_another_manifest_commit() {
+        assert_eq!(
+            pinned_candidate_commit(Some("abc123"), Some("ABC123")).unwrap(),
+            Some("abc123")
+        );
+        assert_eq!(
+            pinned_candidate_commit(Some("abc123"), None).unwrap(),
+            Some("abc123")
+        );
+        assert!(matches!(
+            pinned_candidate_commit(Some("abc123"), Some("other")),
+            Err(VerifyError::CandidateSourceMismatch { .. })
+        ));
+        assert_eq!(
+            pinned_candidate_commit(None, Some("other")).unwrap(),
+            Some("other")
+        );
+        assert_eq!(pinned_candidate_commit(None, None).unwrap(), None);
+    }
+
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn private_deployment(ip: Option<&str>) -> crate::apps::crud::DeploymentView {
+        serde_json::from_value(serde_json::json!({
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "app_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "role": "candidate", "status": "running", "created_at": "fixture",
+            "commit_sha": COMMIT, "private_ip": ip,
+            "public_ip": "203.0.113.7", "endpoint": "internal-nlb.example.test",
+            "requires_client_verification": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn private_selection_never_falls_back_to_public_ip_or_nlb() {
+        for ip in [
+            None,
+            Some(""),
+            Some("nlb.example.test"),
+            Some("https://10.0.0.1"),
+            Some("::1"),
+        ] {
+            assert!(
+                private_deployment_identity(&private_deployment(ip)).is_err(),
+                "{ip:?}"
+            );
+        }
+        for ip in ["10.0.0.1", "100.64.0.1"] {
+            let deployment = private_deployment(Some(ip));
+            let (selected_ip, commit) = private_deployment_identity(&deployment).unwrap();
+            assert_eq!(selected_ip, ip.parse::<std::net::Ipv4Addr>().unwrap());
+            assert_eq!(commit, COMMIT);
+        }
+    }
+
+    #[test]
+    fn private_selection_requires_full_commit_and_rejects_deferred_tls() {
+        for commit in [None, Some("HEAD"), Some("abc123"), Some("not-a-commit")] {
+            let mut deployment = private_deployment(Some("10.0.0.1"));
+            deployment.commit_sha = commit.map(str::to_owned);
+            assert!(
+                private_deployment_identity(&deployment).is_err(),
+                "{commit:?}"
+            );
+        }
+        let mut deployment = private_deployment(Some("10.0.0.1"));
+        deployment.tls_after_switch = true;
+        assert!(private_deployment_identity(&deployment).is_err());
+    }
+
+    #[test]
+    fn private_expected_pcrs_reject_debug_and_malformed_measurements() {
+        let good = enclave_builder::PcrValues {
+            pcr0: "a".repeat(96),
+            pcr1: "b".repeat(96),
+            pcr2: "c".repeat(96),
+            pcr3: None,
+            pcr4: None,
+        };
+        assert!(validate_private_pcrs(&good).is_ok());
+        for bad in [
+            "0".repeat(96),
+            "a".repeat(95),
+            "Z".repeat(96),
+            "A".repeat(96),
+        ] {
+            for index in 0..3 {
+                let mut pcrs = good.clone();
+                [&mut pcrs.pcr0, &mut pcrs.pcr1, &mut pcrs.pcr2][index].clone_from(&bad);
+                assert!(validate_private_pcrs(&pcrs).is_err(), "PCR{index}: {bad}");
+            }
+        }
+    }
 
     #[test]
     fn app_source_ref_rejects_option_shaped_values() {

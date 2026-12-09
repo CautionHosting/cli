@@ -1737,6 +1737,19 @@ pub enum SendShardError {
         location: Location,
     },
 
+    #[error(
+        "deployment {deployment_id} has no valid private IPv4 for shard release; use a deployment with a current private address and connect from a verifier security group inside the VPC [{location}]"
+    )]
+    NoPrivateDeploymentEndpoint {
+        deployment_id: String,
+        location: Location,
+    },
+
+    #[error(
+        "private app has no live deployment; select a deployment with -d <deployment> for shard release [{location}]"
+    )]
+    PrivateDeploymentRequired { location: Location },
+
     #[error("cannot select the bundle for deployment {deployment_id}: {selection} [{location}]")]
     DeploymentBundle {
         deployment_id: String,
@@ -1830,9 +1843,43 @@ pub(crate) fn select_deployment_bundle(
 /// The release destination, resolved once and held for the whole release.
 pub(crate) struct ReleaseTarget {
     pub(crate) app_info: crate::App,
-    pub(crate) public_ip: String,
+    pub(crate) destination_ip: String,
     pub(crate) trust_path: PathBuf,
     pub(crate) deployment: Option<crate::apps::crud::DeploymentView>,
+}
+
+/// Recovery targets the selected instance, never the app's private NLB listener.
+#[tracing::instrument(skip_all, err)]
+fn deployment_release_ip(
+    deployment: &crate::apps::crud::DeploymentView,
+) -> Result<String, SendShardError> {
+    if deployment.requires_client_verification || deployment.private_ip.is_some() {
+        return private_deployment_release_ip(deployment);
+    }
+    deployment
+        .public_ip
+        .clone()
+        .ok_or_else(|| SendShardError::NoDeploymentEndpoint {
+            deployment_id: deployment.id.clone(),
+            status: deployment.status.clone(),
+            location: std::panic::Location::caller(),
+        })
+}
+
+/// Validate the EC2 private-address field without resolving a hostname.
+#[tracing::instrument(skip_all, err)]
+fn private_deployment_release_ip(
+    deployment: &crate::apps::crud::DeploymentView,
+) -> Result<String, SendShardError> {
+    deployment
+        .private_ip
+        .as_deref()
+        .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string())
+        .ok_or_else(|| SendShardError::NoPrivateDeploymentEndpoint {
+            deployment_id: deployment.id.clone(),
+            location: std::panic::Location::caller(),
+        })
 }
 
 fn connection_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
@@ -1958,7 +2005,34 @@ fn local_quorum_bundle(root: &Path) -> Option<PathBuf> {
     .find(|path| path.exists())
 }
 
+/// Private apps need a deployment-scoped endpoint and trust record, including
+/// before the first promotion when the legacy private marker is not present.
+fn private_release_deployment_id(app: &crate::App) -> Result<Option<&str>, SendShardError> {
+    let configured_private = app.configuration.as_ref().is_some_and(|configuration| {
+        match configuration.get("ingress_intent") {
+            Some(intent) => intent
+                .get("private")
+                .is_some_and(serde_json::Value::is_object),
+            None => {
+                configuration
+                    .get("private_ingress")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }
+        }
+    });
+    if !app.private_ingress.unwrap_or(configured_private) {
+        return Ok(None);
+    }
+    app.live_deployment_id.as_deref().map(Some).ok_or_else(|| {
+        SendShardError::PrivateDeploymentRequired {
+            location: std::panic::Location::caller(),
+        }
+    })
+}
+
 /// Send a shard to a running enclave's locksmith daemon.
+#[tracing::instrument(skip_all, err)]
 pub async fn send_shard(
     client: &ApiClient,
     app: Option<String>,
@@ -1976,21 +2050,14 @@ pub async fn send_shard(
                 crate::apps::crud::fetch_deployment(client, app.clone(), selector, false)
                     .await
                     .with_context(Ctx::fetch_deployment())?;
-            // The current endpoint: the EIP once live, else the instance's own IP.
-            let public_ip = deployment.public_ip.clone().ok_or_else(|| {
-                SendShardError::NoDeploymentEndpoint {
-                    deployment_id: deployment.id.clone(),
-                    status: deployment.status.clone(),
-                    location: std::panic::Location::caller(),
-                }
-            })?;
+            let destination_ip = deployment_release_ip(&deployment)?;
             let app_info = client
                 .fetch_app(&deployment.app_id)
                 .await
                 .with_context(Ctx::fetch_app())?;
             ReleaseTarget {
                 app_info,
-                public_ip,
+                destination_ip,
                 // `fetch_deployment` canonicalized the ID it was asked for.
                 trust_path: crate::verify::trusted_hashes_path(Some(&deployment.id)),
                 deployment: Some(deployment),
@@ -2007,18 +2074,39 @@ pub async fn send_shard(
             crate::apps::crud::ensure_bare_target(client, &app_info)
                 .await
                 .with_context(Ctx::bare_target())?;
-            let public_ip =
-                app_info
-                    .public_ip
-                    .clone()
-                    .ok_or_else(|| SendShardError::NoPublicIp {
-                        location: std::panic::Location::caller(),
-                    })?;
+            let deployment = if let Some(id) = private_release_deployment_id(&app_info)? {
+                let deployment = crate::apps::crud::fetch_deployment(
+                    client,
+                    Some(app_info.id.clone()),
+                    id,
+                    false,
+                )
+                .await
+                .with_context(Ctx::fetch_deployment())?;
+                Some(deployment)
+            } else {
+                None
+            };
+            let (destination_ip, trust_path) = match &deployment {
+                Some(deployment) => (
+                    private_deployment_release_ip(deployment)?,
+                    crate::verify::trusted_hashes_path(Some(&deployment.id)),
+                ),
+                None => (
+                    app_info
+                        .public_ip
+                        .clone()
+                        .ok_or_else(|| SendShardError::NoPublicIp {
+                            location: std::panic::Location::caller(),
+                        })?,
+                    crate::verify::trusted_hashes_path(None),
+                ),
+            };
             ReleaseTarget {
                 app_info,
-                public_ip,
-                trust_path: crate::verify::trusted_hashes_path(None),
-                deployment: None,
+                destination_ip,
+                trust_path,
+                deployment,
             }
         }
     };
@@ -2224,7 +2312,7 @@ pub async fn send_shard(
         ));
     }
     let keys = view.keyring;
-    let address_str = format!("{}:49504", target.public_ip);
+    let address_str = format!("{}:49504", target.destination_ip);
     let address: std::net::SocketAddr = address_str
         .parse()
         .with_context(Ctx::invalid_address(&address_str))?;
@@ -2356,6 +2444,94 @@ mod value_tests;
 
 #[cfg(test)]
 mod tests {
+    fn release_deployment() -> crate::apps::crud::DeploymentView {
+        serde_json::from_value(serde_json::json!({
+            "id": "2b7d4f6e-8a40-4c3e-9f1a-5d6c7b8a9e01",
+            "app_id": "11111111-2222-3333-4444-555555555555",
+            "role": "candidate",
+            "status": "running",
+            "created_at": "2026-01-01T00:00:00Z",
+            "public_ip": "198.51.100.42"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn shard_release_uses_private_instance_ipv4_for_candidates_and_live_deployments() {
+        for role in ["candidate", "live"] {
+            let mut deployment = release_deployment();
+            deployment.role = role.into();
+            deployment.requires_client_verification = true;
+            deployment.public_ip = None;
+            deployment.private_ip = Some("10.0.2.7".into());
+            deployment.endpoint = Some("http://internal-app.elb.amazonaws.com".into());
+            assert_eq!(
+                super::deployment_release_ip(&deployment).unwrap(),
+                "10.0.2.7"
+            );
+            deployment.private_ip = Some("172.16.2.8".into());
+            assert_eq!(
+                super::deployment_release_ip(&deployment).unwrap(),
+                "172.16.2.8"
+            );
+            deployment.requires_client_verification = false;
+            deployment.public_ip = Some("198.51.100.42".into());
+            assert_eq!(
+                super::deployment_release_ip(&deployment).unwrap(),
+                "172.16.2.8"
+            );
+        }
+    }
+
+    #[test]
+    fn private_shard_release_rejects_missing_or_invalid_ipv4_without_endpoint_or_public_fallback() {
+        let mut deployment = release_deployment();
+        deployment.requires_client_verification = true;
+        deployment.endpoint = Some("http://internal-app.elb.amazonaws.com".into());
+        for ip in [
+            None,
+            Some(""),
+            Some("internal-app.elb.amazonaws.com"),
+            Some("http://10.0.2.7"),
+            Some("10.0.2.7:49504"),
+            Some("::1"),
+            Some("10.0.2.999"),
+        ] {
+            deployment.private_ip = ip.map(str::to_owned);
+            assert!(
+                matches!(
+                    super::deployment_release_ip(&deployment),
+                    Err(super::SendShardError::NoPrivateDeploymentEndpoint { .. })
+                ),
+                "accepted {ip:?}"
+            );
+            deployment.requires_client_verification = false;
+            assert!(
+                matches!(
+                    super::private_deployment_release_ip(&deployment),
+                    Err(super::SendShardError::NoPrivateDeploymentEndpoint { .. })
+                ),
+                "bare private target accepted {ip:?}"
+            );
+            deployment.requires_client_verification = true;
+        }
+    }
+
+    #[test]
+    fn public_shard_release_preserves_deployment_address_and_missing_endpoint_error() {
+        let mut deployment = release_deployment();
+        assert_eq!(
+            super::deployment_release_ip(&deployment).unwrap(),
+            "198.51.100.42"
+        );
+        deployment.public_ip = None;
+        assert!(matches!(
+            super::deployment_release_ip(&deployment),
+            Err(super::SendShardError::NoDeploymentEndpoint { deployment_id, status, .. })
+                if deployment_id == deployment.id && status == deployment.status
+        ));
+    }
+
     #[test]
     fn imported_bundle_allows_unchanged_expired_recipient_only_with_opt_in() {
         let public_key = include_str!("../tests/fixtures/expired-v0-recipient.asc");

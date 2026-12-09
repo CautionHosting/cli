@@ -7,12 +7,8 @@
 
 use std::fs::File;
 use std::io::Read;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-#[cfg(any(not(target_os = "linux"), test))]
-use std::path::PathBuf;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use dterror::ResultExt;
 use rustix::fs::{self as fd, AtFlags, FlockOperation, Mode, OFlags};
@@ -22,7 +18,6 @@ use super::{SecretHandoff, SharedInitError, SharedInitErrorCtx, refused};
 #[derive(Debug)]
 pub(super) struct Recovery {
     directory: File,
-    #[cfg(any(not(target_os = "linux"), test))]
     path: PathBuf,
     // Keep the nonblocking lock across Docker and the registration HTTP request.
     _lock: File,
@@ -94,34 +89,19 @@ impl Recovery {
         ))?;
         Ok(Self {
             directory,
-            #[cfg(any(not(target_os = "linux"), test))]
             path: path.to_path_buf(),
             _lock: lock,
         })
     }
 
-    /// Linux Docker resolves this path in the host mount namespace. The held
-    /// descriptor pins the directory even if a named ancestor is replaced.
-    #[cfg(target_os = "linux")]
-    pub(super) fn docker_mount(&self) -> Result<String, SharedInitError> {
-        Ok(format!(
-            "/proc/{}/fd/{}:/out",
-            std::process::id(),
-            self.directory.as_raw_fd()
-        ))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn docker_mount(&self) -> Result<String, SharedInitError> {
-        self.canonical_docker_mount()
-    }
-
-    /// Docker Desktop needs a host path rather than a Linux descriptor. Only
-    /// root/current-user-owned ancestors with no other writers are accepted.
+    /// Docker needs a named host path: a Linux /proc/<pid>/fd magic link carries
+    /// the CLI's mount object across namespaces and can fail the bind with EINVAL.
+    /// Only root/current-user-owned ancestors with no other writers are accepted.
     /// A root-owned sticky directory is safe because other users cannot replace
     /// our owned child there. Same-user processes share the caller's trust.
-    #[cfg(any(not(target_os = "linux"), test))]
-    fn canonical_docker_mount(&self) -> Result<String, SharedInitError> {
+    /// This is not an atomic mount binding against a malicious same-user process;
+    /// the caller must recheck the held directory identity before and after Docker.
+    pub(super) fn docker_mount(&self) -> Result<String, SharedInitError> {
         self.verify_named_directory()?;
         let path = self
             .path
@@ -135,7 +115,6 @@ impl Recovery {
         Ok(format!("{path}:/out"))
     }
 
-    #[cfg(any(not(target_os = "linux"), test))]
     pub(super) fn verify_named_directory(&self) -> Result<(), SharedInitError> {
         use SharedInitErrorCtx as Ctx;
         let mut directory =
@@ -298,7 +277,7 @@ mod tests {
         let path = root.join("Application Support").join("recovery");
         let recovery = Recovery::open(&path).unwrap();
         assert_eq!(
-            recovery.canonical_docker_mount().unwrap(),
+            recovery.docker_mount().unwrap(),
             format!("{}:/out", path.display())
         );
         assert!(recovery.verify_named_directory().is_ok());
@@ -309,13 +288,24 @@ mod tests {
         let (_directory, root) = root();
         for name in ["unsafe:ro", "unsafe\npath"] {
             let recovery = Recovery::open(&root.join(name)).unwrap();
-            assert!(recovery.canonical_docker_mount().is_err());
+            assert!(recovery.docker_mount().is_err());
         }
         let parent = root.join("public");
         fs::create_dir(&parent).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
         let recovery = Recovery::open(&parent.join("recovery")).unwrap();
-        assert!(recovery.canonical_docker_mount().is_err());
+        for mode in [0o777, 0o770, 0o702] {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(recovery.docker_mount().is_err(), "unsafe mode {mode:o}");
+        }
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+            assert!(
+                recovery.docker_mount().is_err(),
+                "sticky requires root ownership"
+            );
+        }
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(recovery.docker_mount().is_ok());
     }
 
     #[test]
@@ -323,15 +313,68 @@ mod tests {
         let (_directory, root) = root();
         let path = root.join("recovery");
         let recovery = Recovery::open(&path).unwrap();
-        assert!(recovery.canonical_docker_mount().is_ok());
+        assert!(recovery.docker_mount().is_ok());
         let moved = root.join("moved");
         fs::rename(&path, &moved).unwrap();
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(recovery.docker_mount().is_err());
         assert!(recovery.verify_named_directory().is_err());
         fs::remove_dir(&path).unwrap();
         symlink(&moved, &path).unwrap();
+        assert!(recovery.docker_mount().is_err());
         assert!(recovery.verify_named_directory().is_err());
+    }
+
+    #[test]
+    fn docker_mount_rejects_symlinked_ancestor_even_when_leaf_identity_matches() {
+        let (_directory, root) = root();
+        let parent = root.join("parent");
+        let path = parent.join("recovery");
+        let recovery = Recovery::open(&path).unwrap();
+        assert!(recovery.docker_mount().is_ok());
+        let moved = root.join("moved-parent");
+        fs::rename(&parent, &moved).unwrap();
+        symlink(&moved, &parent).unwrap();
+        assert!(recovery.docker_mount().is_err());
+        assert!(recovery.verify_named_directory().is_err());
+        assert!(Recovery::open(&path).is_err());
+    }
+
+    #[test]
+    fn docker_mount_keeps_registration_lock_on_held_directory() {
+        let (_directory, root) = root();
+        let path = root.join("recovery");
+        let recovery = Recovery::open(&path).unwrap();
+        assert!(recovery.docker_mount().is_ok());
+        assert!(Recovery::open(&path).is_err());
+        let moved = root.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        assert!(recovery.docker_mount().is_err());
+        assert!(Recovery::open(&moved).is_err());
+        drop(recovery);
+        // Parallel tests can fork while the lock is held: CLOEXEC closes the
+        // inherited descriptor at exec, not fork. Allow that window to finish,
+        // but fail immediately on other errors and bound persistent contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let _reopened = loop {
+            match Recovery::open(&moved) {
+                Ok(reopened) => break reopened,
+                Err(error) => {
+                    let contended = matches!(
+                        &error,
+                        SharedInitError::Operation { source, .. }
+                            if source.downcast_ref::<rustix::io::Errno>()
+                                == Some(&rustix::io::Errno::WOULDBLOCK)
+                    );
+                    assert!(
+                        contended && std::time::Instant::now() < deadline,
+                        "reopen renamed recovery after drop: {error:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
     }
 
     #[test]
@@ -339,20 +382,22 @@ mod tests {
         let (_directory, root) = root();
         let path = root.join("recovery");
         let recovery = Recovery::open(&path).unwrap();
-        assert!(recovery.canonical_docker_mount().is_ok());
+        assert!(recovery.docker_mount().is_ok());
         fs::write(path.join("credentials.json"), "delegated-secret-canary").unwrap();
         fs::set_permissions(
             path.join("credentials.json"),
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        let generated = recovery.read().unwrap().unwrap();
         let moved = root.join("moved");
         let victim = root.join("victim");
         fs::create_dir(&victim).unwrap();
         fs::write(victim.join("credentials.json"), "do not delete").unwrap();
         fs::rename(&path, &moved).unwrap();
         symlink(&victim, &path).unwrap();
+        assert!(recovery.docker_mount().is_err());
+        let generated = recovery.read().unwrap().unwrap();
+        assert_eq!(generated.secret.0, "delegated-secret-canary");
         generated.remove_registered().unwrap();
         assert!(!moved.join("credentials.json").exists());
         assert_eq!(

@@ -4,6 +4,87 @@
 use super::*;
 use serde_json::json;
 
+fn bare_app(configuration: Option<serde_json::Value>) -> crate::App {
+    serde_json::from_value(json!({
+        "id": "11111111-2222-3333-4444-555555555555",
+        "state": "running",
+        "provider_resource_id": "i-private",
+        "configuration": configuration,
+        "lifecycle": "deployments",
+    }))
+    .unwrap()
+}
+
+#[test]
+fn bare_shard_release_deserializes_authoritative_ingress_flags() {
+    for private in [false, true] {
+        let mut response = serde_json::to_value(bare_app(None)).unwrap();
+        response["private_ingress"] = json!(private);
+        let app: crate::App = serde_json::from_value(response).unwrap();
+        assert_eq!(app.private_ingress, Some(private));
+        assert_eq!(private_release_deployment_id(&app).is_err(), private);
+    }
+    assert_eq!(bare_app(None).private_ingress, None);
+}
+
+#[test]
+fn bare_private_shard_release_requires_a_deployment_before_first_promotion() {
+    let private = json!({
+        "allowed_security_group_ids": ["sg-0123456789abcdef0"],
+        "verifier_security_group_ids": ["sg-1123456789abcdef0"],
+    });
+    let mut authoritative = bare_app(None);
+    authoritative.private_ingress = Some(true);
+    let apps = [
+        authoritative,
+        bare_app(Some(json!({"ingress_intent": {"private": private}}))),
+        bare_app(Some(json!({"private_ingress": true}))),
+    ];
+    for mut app in apps {
+        // An app-level address must never bypass private deployment selection.
+        app.public_ip = Some("198.51.100.42".into());
+        assert!(matches!(
+            private_release_deployment_id(&app),
+            Err(SendShardError::PrivateDeploymentRequired { .. })
+        ));
+        app.live_deployment_id = Some("2b7d4f6e-8a40-4c3e-9f1a-5d6c7b8a9e01".into());
+        assert_eq!(
+            private_release_deployment_id(&app).unwrap(),
+            app.live_deployment_id.as_deref()
+        );
+    }
+}
+
+#[test]
+fn bare_shard_release_respects_authoritative_public_state_over_legacy_configuration() {
+    let mut app = bare_app(Some(json!({"private_ingress": true})));
+    app.private_ingress = Some(false);
+    assert_eq!(private_release_deployment_id(&app).unwrap(), None);
+}
+
+#[test]
+fn bare_public_shard_release_ignores_null_and_malformed_private_intent() {
+    for configuration in [
+        None,
+        Some(json!({})),
+        Some(json!({"private_ingress": false})),
+        Some(json!({"private_ingress": "true"})),
+        Some(json!({"ingress_intent": {"private": null}})),
+        Some(json!({"ingress_intent": {"private": true}})),
+        Some(json!({"ingress_intent": {"private": "private"}})),
+        Some(json!({"ingress_intent": {"private": []}})),
+        Some(json!({"ingress_intent": {"private": null}, "private_ingress": true})),
+    ] {
+        let app = bare_app(configuration);
+        assert_eq!(
+            private_release_deployment_id(&app).unwrap(),
+            None,
+            "invalid or explicitly public pinned intent must not select private release: {:?}",
+            app.configuration
+        );
+    }
+}
+
 #[test]
 fn deployment_release_uses_only_the_recorded_bundle() {
     let org = vec![

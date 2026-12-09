@@ -31,8 +31,10 @@ const ACCESS_PENDING_RETRY_DELAY: Duration = Duration::from_secs(15);
 const ACCESS_PENDING_RETRY_DELAY: Duration = Duration::from_millis(1);
 const JOURNAL_NAME: &str = "byoc-init-v2.json";
 
+mod private_network;
 #[cfg(unix)]
 mod recovery;
+use private_network::PrivateNetwork;
 
 #[derive(Debug, thiserror::Error, CtxError)]
 pub(crate) enum SharedInitError {
@@ -97,6 +99,8 @@ struct Environment {
     region: String,
     bucket: String,
     state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_network: Option<PrivateNetwork>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -106,6 +110,8 @@ struct AppRequest {
     resource_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     share_with: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_network: Option<PrivateNetwork>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +138,8 @@ struct PendingInit {
     request: AppRequest,
     region: String,
     bootstrap: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local: bool,
 }
 
 /// Metadata only. Never deserialize delegated secrets into a Debug-derived value.
@@ -142,17 +150,25 @@ struct HandoffMetadata {
     organization_id: Uuid,
     environment_id: Uuid,
     aws_region: String,
+    #[serde(default)]
+    private_network: Option<PrivateNetwork>,
 }
 
 #[tracing::instrument(skip_all, err)]
 pub(super) fn uses_v2(
     client: &ApiClient,
+    source_directory: &Path,
     config_path: Option<&Path>,
     options: &ByocInitOptions,
 ) -> Result<bool, SharedInitError> {
     use SharedInitErrorCtx as Ctx;
+    let (private, _) = private_network::requested(source_directory, options)?;
+    if private.is_some() {
+        validate_options(options, private.as_ref())?;
+        return Ok(true);
+    }
     if options.share_with.is_some() || options.environment.is_some() {
-        validate_options(options)?;
+        validate_options(options, None)?;
         return Ok(true);
     }
     let legacy = options.local || options.vpc.vpc_id.is_some() || options.vpc.subnet_ids.is_some();
@@ -180,13 +196,19 @@ pub(super) fn uses_v2(
         .and_then(|value| value.as_u64())
         == Some(2);
     if v2 {
-        validate_options(options)?;
+        validate_options(options, None)?;
     }
     Ok(v2)
 }
 
 #[tracing::instrument(skip_all, err)]
-fn validate_options(options: &ByocInitOptions) -> Result<(), SharedInitError> {
+fn validate_options(
+    options: &ByocInitOptions,
+    private: Option<&PrivateNetwork>,
+) -> Result<(), SharedInitError> {
+    if let Some(private) = private {
+        return private.validate();
+    }
     if options.local {
         return Err(refused(
             "--local is unsupported for shared BYOC v2: apps are provisioned by the server",
@@ -306,6 +328,9 @@ fn validate_resume(
     share_with: Option<Uuid>,
     region: Option<&str>,
 ) -> Result<(), SharedInitError> {
+    if let Some(private) = &pending.request.private_network {
+        private.validate()?;
+    }
     if pending.server_url != server_url
         || pending.organization_id != organization_id
         || pending.request.resource_name != name
@@ -454,6 +479,9 @@ fn handoff_metadata(handoff: &SecretHandoff) -> Result<Option<HandoffMetadata>, 
     let metadata: HandoffMetadata = serde_json::from_str(&handoff.0).map_err(|_| {
         refused("Invalid schema-v2 environment handoff metadata; credential contents were redacted")
     })?;
+    if let Some(network) = &metadata.private_network {
+        network.validate()?;
+    }
     if metadata.schema_version != 2 || metadata.kind != "byoc_environment" {
         return Err(refused(
             "Expected schema_version 2 and kind byoc_environment",
@@ -471,7 +499,8 @@ async fn register_environment(
     region: Option<&str>,
     handoff: SecretHandoff,
 ) -> Result<Environment, SharedInitError> {
-    if let Some(metadata) = handoff_metadata(&handoff)?
+    let metadata = handoff_metadata(&handoff)?;
+    if let Some(metadata) = &metadata
         && (metadata.organization_id != organization_id
             || environment_id.is_some_and(|id| id != metadata.environment_id)
             || region.is_some_and(|region| region != metadata.aws_region))
@@ -531,6 +560,12 @@ async fn register_environment(
             "Registered BYOC environment response does not match the saved request",
         ));
     }
+    if let Some(metadata) = metadata {
+        private_network::require_match(
+            metadata.private_network.as_ref(),
+            environment.private_network.as_ref(),
+        )?;
+    }
     Ok(environment)
 }
 
@@ -559,6 +594,7 @@ fn bootstrap_directory(
 fn bootstrap(
     client: &ApiClient,
     pending: &PendingInit,
+    listed: &[Environment],
     yes: bool,
 ) -> Result<Option<recovery::GeneratedHandoff>, SharedInitError> {
     use SharedInitErrorCtx as Ctx;
@@ -586,81 +622,101 @@ fn bootstrap(
     let (access_key, secret_key, _, token) = detect_aws_credentials().ok_or_else(|| refused(
         "AWS bootstrap credentials are required only when registering a new environment. Ask your organization owner to register one, then retry without local AWS credentials"
     ))?;
-    let pull = Command::new("docker")
-        .args(["pull", BYOC_PROVISIONER_IMAGE])
-        .output()
-        .with_context(Ctx::operation("pull environment bootstrap image"))?;
-    if !pull.status.success() {
-        return Err(refused(
-            "Could not pull the BYOC environment bootstrap image",
-        ));
-    }
-    // Pass credentials by environment name, not process-list-visible argument values.
-    let mut docker = Command::new("docker");
-    docker
-        .args([
-            "run",
-            "--rm",
-            "--env",
-            "AWS_ACCESS_KEY_ID",
-            "--env",
-            "AWS_SECRET_ACCESS_KEY",
-        ])
-        .env("AWS_ACCESS_KEY_ID", access_key)
-        .env("AWS_SECRET_ACCESS_KEY", secret_key)
-        .args([
-            "--env",
-            "BYOC_SCHEMA_VERSION=2",
-            "--env",
-            "OUTPUT_DIR=/out",
-            "--env",
-            "OUTPUT_FILE=/out/credentials.json",
-            "--env",
-            "ENVIRONMENT_STATE_DIR=/out/environment-state",
-        ])
-        .arg("--env")
-        .arg(format!("ORGANIZATION_ID={}", pending.organization_id))
-        .arg("--env")
-        .arg(format!("ENVIRONMENT_ID={}", pending.request.environment_id))
-        .arg("--env")
-        .arg(format!("AWS_REGION={}", pending.region))
-        .arg("--volume")
-        .arg(docker_mount);
-    #[cfg(unix)]
-    {
-        docker.arg("--user").arg(format!(
-            "{}:{}",
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw()
-        ));
-    }
-    if let Some(token) = token {
-        docker
-            .args(["--env", "AWS_SESSION_TOKEN"])
-            .env("AWS_SESSION_TOKEN", token);
-    }
-    let result = docker
-        .arg(BYOC_PROVISIONER_IMAGE)
-        .output()
-        .with_context(Ctx::operation("run environment bootstrap container"))?;
-    // Docker Desktop cannot mount Linux /proc descriptors. Its portable named
-    // mount is accepted only through trusted ancestors and must still identify
-    // the held recovery directory after the container returns.
-    #[cfg(not(target_os = "linux"))]
-    recovery.verify_named_directory()?;
-    // Neither stdout nor stderr is forwarded, including failure output. Older
-    // images and SDK exceptions can print generated or bootstrap credentials.
-    if !result.status.success() {
-        return Err(refused(
-            "Environment bootstrap failed. Private recovery files were retained. Retry the same command with the same environment ID",
-        ));
-    }
-    match recovery.read()? {
-        Ok(generated) => Ok(Some(generated)),
-        Err(_) => Err(refused(
-            "The bootstrap container did not produce a private environment handoff; recovery state was retained",
-        )),
-    }
+    private_network::bootstrap_if_available(
+        listed,
+        pending,
+        || {
+            private_network::verified_bootstrap_account(
+                &access_key,
+                &secret_key,
+                token.as_deref(),
+                &pending.region,
+            )
+        },
+        || {
+            let image = private_network::bootstrap_image(pending.local);
+            if !pending.local {
+                let pull = Command::new("docker")
+                    .args(["pull", image])
+                    .output()
+                    .with_context(Ctx::operation("pull environment bootstrap image"))?;
+                if !pull.status.success() {
+                    return Err(refused(
+                        "Could not pull the BYOC environment bootstrap image",
+                    ));
+                }
+            }
+            // Pass credentials by environment name, not process-list-visible argument values.
+            let mut docker = Command::new("docker");
+            docker
+                .args([
+                    "run",
+                    "--rm",
+                    "--env",
+                    "AWS_ACCESS_KEY_ID",
+                    "--env",
+                    "AWS_SECRET_ACCESS_KEY",
+                ])
+                .env("AWS_ACCESS_KEY_ID", &access_key)
+                .env("AWS_SECRET_ACCESS_KEY", &secret_key)
+                .args([
+                    "--env",
+                    "BYOC_SCHEMA_VERSION=2",
+                    "--env",
+                    "OUTPUT_DIR=/out",
+                    "--env",
+                    "OUTPUT_FILE=/out/credentials.json",
+                    "--env",
+                    "ENVIRONMENT_STATE_DIR=/out/environment-state",
+                ])
+                .arg("--env")
+                .arg(format!("ORGANIZATION_ID={}", pending.organization_id))
+                .arg("--env")
+                .arg(format!("ENVIRONMENT_ID={}", pending.request.environment_id))
+                .arg("--env")
+                .arg(format!("AWS_REGION={}", pending.region))
+                .arg("--volume")
+                .arg(docker_mount);
+            #[cfg(unix)]
+            {
+                docker.arg("--user").arg(format!(
+                    "{}:{}",
+                    rustix::process::geteuid().as_raw(),
+                    rustix::process::getegid().as_raw()
+                ));
+            }
+            if let Some(token) = token.as_deref() {
+                docker
+                    .args(["--env", "AWS_SESSION_TOKEN"])
+                    .env("AWS_SESSION_TOKEN", token);
+            }
+            private_network::bootstrap_placement(
+                &mut docker,
+                pending.request.private_network.as_ref(),
+            );
+            recovery.verify_named_directory()?;
+            let result = docker
+                .arg(image)
+                .output()
+                .with_context(Ctx::operation("run environment bootstrap container"))?;
+            // The trusted named mount must still identify the held recovery
+            // directory before importing anything, even after a failed container.
+            recovery.verify_named_directory()?;
+            // Neither stdout nor stderr is forwarded, including failure output. Older
+            // images and SDK exceptions can print generated or bootstrap credentials.
+            if !result.status.success() {
+                return Err(refused(
+                    "Environment bootstrap failed. Private recovery files were retained. Retry the same command with the same environment ID",
+                ));
+            }
+            match recovery.read()? {
+                Ok(generated) => Ok(Some(generated)),
+                Err(_) => Err(refused(
+                    "The bootstrap container did not produce a private environment handoff; recovery state was retained",
+                )),
+            }
+        },
+    )
 }
 
 #[tracing::instrument(skip_all, err)]
@@ -668,17 +724,25 @@ async fn bootstrap_and_register(
     client: &ApiClient,
     session: &str,
     pending: &PendingInit,
+    listed: &[Environment],
     yes: bool,
 ) -> Result<Option<Environment>, SharedInitError> {
     require_bootstrap_owner(client, session, pending.organization_id).await?;
     #[cfg(unix)]
     {
-        let Some(mut generated) = bootstrap(client, pending, yes)? else {
+        let Some(mut generated) = bootstrap(client, pending, listed, yes)? else {
             return Ok(None);
         };
         // Keep the opened source and directory lock until registration is both
         // successful and identity-checked. Failed registrations retain the key.
         let handoff = SecretHandoff(std::mem::take(&mut generated.secret.0));
+        let metadata = handoff_metadata(&handoff)?.ok_or_else(|| {
+            refused("Generated bootstrap handoff must expose its immutable placement")
+        })?;
+        private_network::require_match(
+            pending.request.private_network.as_ref(),
+            metadata.private_network.as_ref(),
+        )?;
         let environment = register_environment(
             client,
             session,
@@ -688,12 +752,16 @@ async fn bootstrap_and_register(
             handoff,
         )
         .await?;
+        private_network::require_match(
+            pending.request.private_network.as_ref(),
+            environment.private_network.as_ref(),
+        )?;
         generated.remove_registered()?;
         Ok(Some(environment))
     }
     #[cfg(not(unix))]
     {
-        let _ = yes;
+        let _ = (yes, listed);
         Err(refused(
             "Automatic BYOC bootstrap requires a Unix Docker client. Import a customer-generated environment handoff with --config instead",
         ))
@@ -781,12 +849,36 @@ pub(super) async fn init(
     link: &CheckoutLink,
 ) -> Result<(), SharedInitError> {
     use SharedInitErrorCtx as Ctx;
-    validate_options(&options)?;
+    let (private, configured_region) = private_network::requested(Path::new("."), &options)?;
+    if region
+        .as_ref()
+        .zip(configured_region.as_ref())
+        .is_some_and(|(flag, configured)| flag != configured)
+    {
+        return Err(refused(
+            "--region must match caution.hcl private placement region",
+        ));
+    }
+    let region = region.or(configured_region);
+    validate_options(&options, private.as_ref())?;
     let deployment_path = client
         .get_deployment_path()
         .with_context(Ctx::operation("locate deployment state"))?;
     let journal_path = deployment_path.with_file_name(JOURNAL_NAME);
     let existing = load_pending(&journal_path)?;
+    if let Some(pending) = &existing {
+        if private.is_some() {
+            private_network::require_match(
+                pending.request.private_network.as_ref(),
+                private.as_ref(),
+            )?;
+        }
+        if pending.local != options.local {
+            return Err(refused(
+                "Retry with the original --local image selection; pending bootstrap identity was retained",
+            ));
+        }
+    }
     validate_checkout(link, existing.as_ref())?;
     let auth = client
         .ensure_authenticated()
@@ -806,6 +898,17 @@ pub(super) async fn init(
         .map(handoff_metadata)
         .transpose()?
         .flatten();
+    if let Some(metadata) = &metadata {
+        if private.is_some() {
+            private_network::require_match(private.as_ref(), metadata.private_network.as_ref())?;
+        }
+        if let Some(pending) = &existing {
+            private_network::require_match(
+                pending.request.private_network.as_ref(),
+                metadata.private_network.as_ref(),
+            )?;
+        }
+    }
     if let Some(metadata) = &metadata
         && metadata.organization_id != organization_id
     {
@@ -871,6 +974,14 @@ pub(super) async fn init(
             handoff,
         )
         .await?;
+        if let Some(pending) = &existing {
+            private_network::require_match(
+                pending.request.private_network.as_ref(),
+                environment.private_network.as_ref(),
+            )?;
+        } else if private.is_some() {
+            private_network::require_match(private.as_ref(), environment.private_network.as_ref())?;
+        }
         selected = Some(environment.id);
         listed.retain(|listed| listed.id != environment.id);
         listed.push(environment.clone());
@@ -908,12 +1019,24 @@ pub(super) async fn init(
             return Err(refused("--region does not match the environment handoff"));
         }
         let requested_region = region.as_deref().or(imported_region);
-        let registered = select_environment(&listed, organization_id, selected, requested_region)?;
+        let registered = private_network::select(
+            &listed,
+            organization_id,
+            selected,
+            requested_region,
+            private.as_ref(),
+        )?;
+        let registered = registered.as_ref();
         let environment_id = registered
             .map(|environment| environment.id)
             .or(selected)
             .unwrap_or_else(Uuid::new_v4);
         let bootstrap = registered.is_none();
+        if bootstrap && private.is_some() && !options.local {
+            return Err(refused(
+                "Private bootstrap requires --local with the updated provisioner source until a qualified private-capable image is published; the public production image pin is unchanged",
+            ));
+        }
         if bootstrap {
             require_bootstrap_owner(client, auth.session_id(), organization_id).await?;
         }
@@ -930,9 +1053,13 @@ pub(super) async fn init(
                 environment_id,
                 resource_name: name,
                 share_with,
+                private_network: registered
+                    .and_then(|environment| environment.private_network.clone())
+                    .or_else(|| private.clone()),
             },
             region: resolved_region,
             bootstrap,
+            local: options.local,
         };
         persist_pending(&journal_path, &pending)?;
         pending
@@ -954,7 +1081,8 @@ pub(super) async fn init(
         environment.clone()
     } else if pending.bootstrap {
         let Some(environment) =
-            bootstrap_and_register(client, auth.session_id(), &pending, options.yes).await?
+            bootstrap_and_register(client, auth.session_id(), &pending, &listed, options.yes)
+                .await?
         else {
             output::status("Aborted. The saved IDs will be reused on retry.");
             return Ok(());
@@ -965,6 +1093,10 @@ pub(super) async fn init(
             "The pending BYOC environment is no longer registered. Recovery state was retained",
         ));
     };
+    private_network::require_match(
+        pending.request.private_network.as_ref(),
+        environment.private_network.as_ref(),
+    )?;
     let app = create_app(client, auth.session_id(), &pending.request).await?;
     // Re-inspect after the long request so an unrelated link is never overwritten.
     let current_link = crate::inspect_checkout_link(deployment_path, Path::new("."), None)
@@ -1164,6 +1296,7 @@ fn validate_cleanup_receipt(
         || row.region != preview.region
         || row.state != "revoked"
         || row.bucket != original.environment.bucket
+        || row.private_network != original.environment.private_network
         || environment.iam_user != original.iam_user
         || environment.runtime_boundary_arn != original.runtime_boundary_arn
         || environment.builder_boundary_arn != original.builder_boundary_arn
@@ -1311,12 +1444,12 @@ mod tests {
     use clap::Parser;
     use std::sync::{Arc, Mutex};
 
-    const ORG: Uuid = Uuid::from_u128(1);
-    const ENV: Uuid = Uuid::from_u128(2);
+    pub(super) const ORG: Uuid = Uuid::from_u128(1);
+    pub(super) const ENV: Uuid = Uuid::from_u128(2);
     const APP: Uuid = Uuid::from_u128(3);
-    const SOURCE: Uuid = Uuid::from_u128(4);
+    pub(super) const SOURCE: Uuid = Uuid::from_u128(4);
 
-    fn environment(id: Uuid) -> Environment {
+    pub(super) fn environment(id: Uuid) -> Environment {
         Environment {
             id,
             organization_id: ORG,
@@ -1324,9 +1457,10 @@ mod tests {
             region: "us-east-1".into(),
             bucket: "private-images".into(),
             state: "active".into(),
+            private_network: None,
         }
     }
-    fn pending() -> PendingInit {
+    pub(super) fn pending() -> PendingInit {
         PendingInit {
             server_url: "https://api.example.test".into(),
             organization_id: ORG,
@@ -1335,9 +1469,11 @@ mod tests {
                 environment_id: ENV,
                 resource_name: "example".into(),
                 share_with: Some(SOURCE),
+                private_network: None,
             },
             region: "us-east-1".into(),
             bootstrap: false,
+            local: false,
         }
     }
     fn unlinked() -> CheckoutLink {
@@ -1368,6 +1504,226 @@ mod tests {
             access_token: token.then(|| "test-token".into()),
             workdir: Some(directory.to_path_buf()),
         }
+    }
+
+    pub(super) fn private_fixture() -> PrivateNetwork {
+        PrivateNetwork {
+            vpc_id: "vpc-0123456789abcdef0".into(),
+            subnet_ids: vec![
+                "subnet-0123456789abcdef0".into(),
+                "subnet-1123456789abcdef0".into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn private_onboarding_selects_v2_and_the_real_local_image_without_changing_public_defaults() {
+        assert!(matches!(
+            crate::Cli::try_parse_from([
+                "caution",
+                "init",
+                "--byoc",
+                "--private-network",
+                "--local",
+                "--vpc-id",
+                "vpc-0123456789abcdef0",
+                "--subnet-ids",
+                "subnet-0123456789abcdef0",
+                "--byoc-environment",
+                &ENV.to_string(),
+            ])
+            .unwrap()
+            .command,
+            crate::Commands::Init {
+                private_network: true,
+                local: true,
+                ..
+            }
+        ));
+        assert!(crate::Cli::try_parse_from(["caution", "init", "--private-network"]).is_err());
+        let directory = tempfile::tempdir().unwrap();
+        let client = client(directory.path(), "http://127.0.0.1:1".into(), true);
+        let mut options = ByocInitOptions {
+            local: true,
+            vpc: super::super::VpcSelection {
+                vpc_id: Some(private_fixture().vpc_id),
+                subnet_ids: Some(private_fixture().subnet_ids),
+            },
+            ..Default::default()
+        };
+        assert!(
+            !uses_v2(&client, directory.path(), None, &options).unwrap(),
+            "unopted legacy flags stay legacy"
+        );
+        options.private_network = true;
+        assert!(uses_v2(&client, directory.path(), None, &options).is_err());
+        assert_eq!(
+            private_network::bootstrap_image(true),
+            super::super::BYOC_PROVISIONER_LOCAL_IMAGE
+        );
+        assert_eq!(
+            private_network::bootstrap_image(false),
+            BYOC_PROVISIONER_IMAGE
+        );
+        assert!(
+            BYOC_PROVISIONER_IMAGE.contains(
+                "@sha256:302796884c69aa6fcfc985e6b9c825f26bddaaf66c2c3f78f31f3c5d8ac79748"
+            )
+        );
+        let mut docker = Command::new("docker");
+        private_network::bootstrap_placement(&mut docker, Some(&private_fixture()));
+        let args: Vec<_> = docker.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "--env",
+                "VPC_ID=vpc-0123456789abcdef0",
+                "--env",
+                "SUBNET_IDS=subnet-0123456789abcdef0,subnet-1123456789abcdef0"
+            ]
+        );
+        let mut public = Command::new("docker");
+        private_network::bootstrap_placement(&mut public, None);
+        assert_eq!(public.get_args().count(), 0);
+        fs::write(
+            directory.path().join("caution.hcl"),
+            r#"
+            caution {
+              provider {
+                type = "aws"
+                region = "us-east-1"
+                vpc_id = "vpc-0123456789abcdef0"
+                subnet_ids = ["subnet-0123456789abcdef0", "subnet-1123456789abcdef0"]
+                private_ingress {
+                  allowed_security_group_ids = ["sg-0123456789abcdef0"]
+                  verifier_security_group_ids = ["sg-1123456789abcdef0"]
+                }
+              }
+            }
+            enclave "app" {
+              network {
+                ingress {
+                  cidr_ipv4 = "10.0.0.0/8"
+                  port = 8080
+                }
+                http {
+                  port = 8080
+                  e2e_encryption { mode = "steve" }
+                }
+              }
+            }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            private_network::requested(directory.path(), &ByocInitOptions::default()).unwrap(),
+            (Some(private_fixture()), Some("us-east-1".into()))
+        );
+        assert!(uses_v2(&client, directory.path(), None, &options).unwrap());
+        assert_eq!(
+            private_network::requested(directory.path(), &options)
+                .unwrap()
+                .0,
+            Some(private_fixture())
+        );
+        assert!(
+            uses_v2(
+                &client,
+                directory.path(),
+                None,
+                &ByocInitOptions {
+                    local: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+        );
+        options.vpc.vpc_id = Some("vpc-1123456789abcdef0".into());
+        assert!(uses_v2(&client, directory.path(), None, &options).is_err());
+    }
+
+    #[test]
+    fn private_pending_binding_and_receipt_keep_exact_placement_and_legacy_omission() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(JOURNAL_NAME);
+        let public = serde_json::to_value(pending()).unwrap();
+        assert!(public["request"].get("private_network").is_none());
+        assert!(public.get("local").is_none());
+        let mut pending = pending();
+        pending.request.private_network = Some(private_fixture());
+        pending.local = true;
+        persist_pending(&path, &pending).unwrap();
+        let restored = load_pending(&path).unwrap().unwrap();
+        assert_eq!(restored.request, pending.request);
+        assert!(restored.local);
+        let mut changed = private_fixture();
+        changed.subnet_ids.reverse();
+        assert!(
+            private_network::require_match(
+                Some(&changed),
+                restored.request.private_network.as_ref()
+            )
+            .is_err()
+        );
+        assert!(
+            private_network::require_match(None, restored.request.private_network.as_ref())
+                .is_err()
+        );
+        assert!(private_network::require_match(Some(&changed), None).is_err());
+        let mut private_environment = environment(ENV);
+        private_environment.private_network = Some(private_fixture());
+        // Selection does not upgrade public grants. Bootstrap separately verifies
+        // that the selected account/region permits a fresh environment identity.
+        assert!(
+            private_network::select(
+                &[environment(ENV)],
+                ORG,
+                None,
+                None,
+                Some(&private_fixture())
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            private_network::select(
+                &[environment(ENV)],
+                ORG,
+                Some(ENV),
+                None,
+                Some(&private_fixture())
+            )
+            .is_err()
+        );
+        assert_eq!(
+            private_network::select(
+                &[private_environment.clone(), environment(SOURCE)],
+                ORG,
+                None,
+                None,
+                Some(&private_fixture())
+            )
+            .unwrap()
+            .unwrap()
+            .id,
+            ENV
+        );
+        let serialized = serde_json::to_value(&private_environment).unwrap();
+        let restored: Environment = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(
+            restored.private_network,
+            private_environment.private_network
+        );
+        assert_eq!(
+            serialized["private_network"],
+            serde_json::json!(private_fixture())
+        );
+        assert!(
+            serde_json::to_value(environment(ENV))
+                .unwrap()
+                .get("private_network")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1801,7 +2157,7 @@ mod tests {
     }
 
     #[test]
-    fn selector_arguments_require_byoc_and_conflict_with_legacy_options() {
+    fn selector_arguments_require_byoc_and_validate_legacy_options_before_effects() {
         let source = SOURCE.to_string();
         let environment = ENV.to_string();
         for flag in ["--share-with", "--byoc-environment"] {
@@ -1810,14 +2166,14 @@ mod tests {
                 crate::Cli::try_parse_from(["caution", "init", "--byoc", flag, "invalid-uuid"])
                     .is_err()
             );
-            for incompatible in [
+            for conditional in [
                 vec!["--local"],
                 vec!["--vpc-id", "vpc-0abc"],
                 vec!["--vpc-id", "vpc-0abc", "--subnet-ids", "subnet-0abc"],
             ] {
                 let mut args = vec!["caution", "init", "--byoc", flag, &source];
-                args.extend(incompatible);
-                assert!(crate::Cli::try_parse_from(args).is_err());
+                args.extend(conditional);
+                assert!(crate::Cli::try_parse_from(args).is_ok());
             }
         }
         assert!(matches!(
@@ -1839,10 +2195,13 @@ mod tests {
             }
         ));
         assert!(
-            validate_options(&ByocInitOptions {
-                local: true,
-                ..Default::default()
-            })
+            validate_options(
+                &ByocInitOptions {
+                    local: true,
+                    ..Default::default()
+                },
+                None
+            )
             .unwrap_err()
             .to_string()
             .contains("--local is unsupported")
@@ -1855,7 +2214,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            validate_options(&options)
+            validate_options(&options, None)
                 .unwrap_err()
                 .to_string()
                 .contains("schema-v1")
@@ -2048,13 +2407,20 @@ mod tests {
         ] {
             fs::write(&path, body).unwrap();
             assert_eq!(
-                uses_v2(&client, Some(&path), &ByocInitOptions::default()).unwrap(),
+                uses_v2(
+                    &client,
+                    directory.path(),
+                    Some(&path),
+                    &ByocInitOptions::default()
+                )
+                .unwrap(),
                 expected
             );
         }
         assert!(
             uses_v2(
                 &client,
+                directory.path(),
                 Some(&path),
                 &ByocInitOptions {
                     environment: Some(ENV),
@@ -2063,12 +2429,12 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(uses_v2(&client, None, &ByocInitOptions::default()).unwrap());
+        assert!(uses_v2(&client, directory.path(), None, &ByocInitOptions::default()).unwrap());
     }
 
     #[tokio::test]
     async fn member_init_restarts_with_identical_saved_request_and_auth_without_aws() {
-        for token in [false, true] {
+        for (token, private) in [(false, false), (true, false), (false, true), (true, true)] {
             let directory = tempfile::tempdir().unwrap();
             let requests = Arc::new(Mutex::new(Vec::<AppRequest>::new()));
             let seen = Arc::clone(&requests);
@@ -2081,7 +2447,11 @@ mod tests {
                     match (request.method(), request.uri().path()) {
                         (&Method::GET, "/api/organizations") => (StatusCode::OK, axum::Json(serde_json::json!([{"id": ORG}]))),
                         (&Method::GET, "/api/access-tokens/me") => (StatusCode::OK, axum::Json(serde_json::json!({"organization_id": ORG}))),
-                        (&Method::GET, "/api/byoc/environments") => (StatusCode::OK, axum::Json(serde_json::json!([environment(ENV)]))),
+                        (&Method::GET, "/api/byoc/environments") => {
+                            let mut environment = environment(ENV);
+                            environment.private_network = private.then(private_fixture);
+                            (StatusCode::OK, axum::Json(serde_json::json!([environment])))
+                        },
                         (&Method::GET, path) if path == format!("/api/byoc/apps/{SOURCE}") => (StatusCode::OK, axum::Json(serde_json::json!({
                             "id": SOURCE, "resource_name":"source", "git_url":"ssh://source", "state":"running", "configuration": {},
                             "byoc": {"environment_id":ENV,"network_id":Uuid::from_u128(10),"status":"active"} }))),
@@ -2090,6 +2460,7 @@ mod tests {
                             let app_request: AppRequest = serde_json::from_slice(&body).unwrap(); let persisted = load_pending(&server_journal).unwrap().unwrap();
                             assert_eq!(persisted.request, app_request, "identity must be durable before server provisioning");
                             assert_eq!(app_request.environment_id, ENV); assert_eq!(app_request.share_with, Some(SOURCE));
+                            assert_eq!(app_request.private_network, private.then(private_fixture));
                             assert!(!String::from_utf8_lossy(&body).contains("aws_")); seen.lock().unwrap().push(app_request);
                             (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({"error":"secret-canary"})))
                         },
@@ -2384,7 +2755,7 @@ mod tests {
         drop(recovery::Recovery::open(output_path.parent().unwrap()).unwrap());
         fs::write(&output_path, "delegated-secret-canary").unwrap();
         fs::set_permissions(&output_path, fs::Permissions::from_mode(0o600)).unwrap();
-        let handoff = bootstrap(&client, &pending, false).unwrap().unwrap();
+        let handoff = bootstrap(&client, &pending, &[], false).unwrap().unwrap();
         assert_eq!(handoff.secret.0, "delegated-secret-canary");
         assert_eq!(fs::read_to_string(&output_path).unwrap(), handoff.secret.0);
         assert!(!format!("{handoff:?}").contains("delegated-secret-canary"));
@@ -2469,3 +2840,6 @@ mod tests {
         assert!(!directory.path().join(JOURNAL_NAME).exists());
     }
 }
+
+#[cfg(test)]
+mod private_network_tests;

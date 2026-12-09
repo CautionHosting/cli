@@ -16,6 +16,10 @@ pub mod byoc;
 pub mod network_policy;
 pub use network_policy::NetworkPolicyError;
 mod historical;
+mod private_ingress;
+pub use private_ingress::{
+    MAX_PRIVATE_INGRESS_SECURITY_GROUPS, PrivateIngressConfig, PrivateIngressError,
+};
 mod traffic_rule;
 pub use historical::HistoricalConfigError;
 mod restart;
@@ -54,6 +58,9 @@ pub struct AwsProviderConfig {
     pub vpc_id: Option<String>,
     pub subnet_ids: Option<Vec<String>>,
     pub security_group_id: Option<String>,
+    /// Opt-in private AWS ingress; omission preserves public deployment behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_ingress: Option<PrivateIngressConfig>,
 }
 
 /// Top-level `caution { }` block.
@@ -529,6 +536,13 @@ pub enum FromProcfileError {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error, dterror::CtxError)]
 pub enum FromStrError {
+    #[error("invalid private ingress configuration [{location}]")]
+    InvalidPrivateIngress {
+        #[location]
+        location: dterror::Location,
+        #[source]
+        source: dterror::BoxError,
+    },
     #[error("invalid network policy for enclave '{enclave}' [{location}]")]
     NetworkPolicy {
         enclave: String,
@@ -1140,6 +1154,7 @@ impl ConfigurationFile {
                         vpc_id: aws_vpc_id,
                         subnet_ids: aws_subnet_id.map(|id| vec![id]),
                         security_group_id: aws_security_group_id,
+                        private_ingress: None,
                     }))
                 }
                 other => {
@@ -1205,6 +1220,8 @@ impl ConfigurationFile {
                 source: Box::new(source),
             });
         }
+
+        private_ingress::validate(&config).with_context(Ctx::invalid_private_ingress())?;
 
         if let Some(ref enclaves) = config.enclave {
             if enclaves.len() > 1 {
@@ -2461,6 +2478,7 @@ caution {
                     vpc_id: Some("vpc-0a1b2c3d".into()),
                     subnet_ids: Some(vec!["subnet-0a1b2c3d".into()]),
                     security_group_id: None,
+                    private_ingress: None,
                 })),
             }),
             enclave: None,
@@ -3444,6 +3462,7 @@ enclave "test" {
             vpc_id: None,
             subnet_ids: Some(vec!["subnet-zzzz".into()]),
             security_group_id: None,
+            private_ingress: None,
         });
         let err = validate_provider(&provider).unwrap_err();
         assert!(
