@@ -390,7 +390,7 @@ pub enum SshKeysRemoveError {
         source: BoxError,
     },
 
-    /// The HTTP delete request for the key failed.
+    /// The signed HTTP delete request for the key failed; `signed_delete` still returns errors from its legacy boundary.
     #[error("HTTP request failed [{location}]")]
     Http {
         #[location]
@@ -419,14 +419,9 @@ pub async fn remove(client: &ApiClient, fingerprint: &str) -> Result<(), SshKeys
         .await
         .with_context(Ctx::ensure_authenticated())?;
 
-    // Note: This is a DELETE mutation. get_protected_json only handles GETs.
-    // Username claim gate check relies on the server returning username_required error
-    // which we don't handle here - mutations would need a separate delete_protected helper.
+    // The gateway requires a passkey signature to delete an SSH key.
     let response = client
-        .client
-        .delete(format!("{}/ssh-keys/{}", client.base_url, fingerprint))
-        .header("X-Session-ID", config.session_id)
-        .send()
+        .signed_delete(&config.session_id, &ssh_key_path(fingerprint))
         .await
         .with_context(Ctx::http())?;
 
@@ -440,6 +435,21 @@ pub async fn remove(client: &ApiClient, fingerprint: &str) -> Result<(), SshKeys
 
     output::success("Key removed.");
     Ok(())
+}
+
+/// The API path of one SSH key. The fingerprint is a single percent-encoded
+/// path segment, as the dashboard sends it (`encodeURIComponent`): base64
+/// fingerprints often contain `/`.
+fn ssh_key_path(fingerprint: &str) -> String {
+    let mut path = String::from("/ssh-keys/");
+    for byte in fingerprint.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            path.push(char::from(byte));
+        } else {
+            path.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    path
 }
 
 #[derive(Debug, thiserror::Error, CtxError)]
@@ -550,6 +560,15 @@ mod tests {
     fn fingerprint_ignores_comment_and_is_stable() {
         assert_eq!(ssh_fingerprint(KEY_WITH_COMMENT), EXPECTED_KEY_FINGERPRINT);
         assert_eq!(ssh_fingerprint(KEY_BARE), EXPECTED_KEY_FINGERPRINT);
+    }
+
+    #[test]
+    fn key_path_keeps_the_fingerprint_in_one_segment() {
+        assert_eq!(
+            ssh_key_path(EXPECTED_KEY_FINGERPRINT),
+            "/ssh-keys/SHA256%3AYw3NKWbEM2aRElRIu7JbT%2FQSpJxzLbLIq8G4WBvXEN0"
+        );
+        assert_eq!(ssh_key_path("a+b=c"), "/ssh-keys/a%2Bb%3Dc");
     }
 
     #[test]
