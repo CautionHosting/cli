@@ -2243,7 +2243,7 @@ pub(crate) enum GetAttestationUrlError {
     },
 
     #[error(
-        "no public IP available. Run 'caution app get <id/null>' to check deployment status, or provide --url explicitly [{location}]"
+        "no public IP available. Run 'caution apps get' to check deployment status, or pass --attestation-url [{location}]"
     )]
     NoPublicIp {
         #[location]
