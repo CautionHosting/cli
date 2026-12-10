@@ -3,5 +3,6 @@
 
 pub mod crud;
 pub mod download_eif;
+pub(crate) mod logs;
 pub mod migrate_procfile;
 pub(crate) mod sync;

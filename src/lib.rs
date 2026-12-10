@@ -754,6 +754,8 @@ enum AppCommands {
         )]
         lint: bool,
     },
+    #[command(about = "Retrieve a persisted builder-log snapshot")]
+    Logs(apps::logs::Logs),
     #[command(about = "Rename an application")]
     Rename {
         #[arg(help = "New name for the app")]
@@ -4270,6 +4272,11 @@ pub async fn run() -> Result<(), RunError> {
             // builds reach this arm.
             AppCommands::Build { no_cache, .. } => {
                 verify::build_local(&client, no_cache)
+                    .await
+                    .with_context(Ctx::command_dispatch())?;
+            }
+            AppCommands::Logs(args) => {
+                apps::logs::run(&client, &args)
                     .await
                     .with_context(Ctx::command_dispatch())?;
             }

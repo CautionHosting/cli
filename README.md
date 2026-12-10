@@ -134,6 +134,30 @@ older `--from-local` and `--save-pcrs` options are deprecated. See
 
 ## Operational workflows
 
+### Builder logs
+
+Retrieve the latest persisted build-attempt snapshot for an app, or select an
+exact attempt UUID:
+
+```sh
+caution apps logs <app-uuid> --type build
+caution apps logs <app-uuid> --type build --build <build-uuid> > build.log
+```
+
+This uses your existing login session or `CAUTION_ACCESS_TOKEN`. The CLI sends
+`GET /api/resources/<app-uuid>/build-logs`, with `?build=<build-uuid>` only when
+selected. Build ID, commit, status, availability, and a truncation warning go to
+stderr. Only log text goes to stdout. Terminal control sequences are escaped in
+both streams, including redirected output. Newlines and tabs in log text are
+preserved, but carriage returns and escape codes are not executed.
+
+A failed build or unavailable log is a successful retrieval, not a CLI failure.
+Inspect the metadata to distinguish an unavailable snapshot from an empty log.
+A 404 means no matching build attempt and returns a nonzero exit status. Other
+request or response errors also fail without printing arbitrary API error bodies.
+This command retrieves one snapshot, does not follow a running build, and does
+not retrieve or change runtime logs.
+
 ### CI SSH App Access
 
 `caution apps get`, `caution destroy`, and its compatibility form
