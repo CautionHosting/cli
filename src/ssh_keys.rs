@@ -437,10 +437,12 @@ pub async fn remove(client: &ApiClient, fingerprint: &str) -> Result<(), SshKeys
     Ok(())
 }
 
-/// The API path of one SSH key. The fingerprint is a single percent-encoded
-/// path segment, as the dashboard sends it (`encodeURIComponent`): base64
-/// fingerprints often contain `/`.
+/// The API path of one SSH key. The gateway stores fingerprints without the
+/// OpenSSH `SHA256:` prefix that `ssh-keys list` shows, so either form is
+/// accepted. The fingerprint is a single percent-encoded path segment, as the
+/// dashboard sends it (`encodeURIComponent`): base64 fingerprints often contain `/`.
 fn ssh_key_path(fingerprint: &str) -> String {
+    let fingerprint = fingerprint.strip_prefix("SHA256:").unwrap_or(fingerprint);
     let mut path = String::from("/ssh-keys/");
     for byte in fingerprint.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -564,11 +566,18 @@ mod tests {
 
     #[test]
     fn key_path_keeps_the_fingerprint_in_one_segment() {
-        assert_eq!(
-            ssh_key_path(EXPECTED_KEY_FINGERPRINT),
-            "/ssh-keys/SHA256%3AYw3NKWbEM2aRElRIu7JbT%2FQSpJxzLbLIq8G4WBvXEN0"
-        );
         assert_eq!(ssh_key_path("a+b=c"), "/ssh-keys/a%2Bb%3Dc");
+        assert_eq!(ssh_key_path("a/b"), "/ssh-keys/a%2Fb");
+    }
+
+    #[test]
+    fn key_path_accepts_the_listed_fingerprint_with_or_without_prefix() {
+        const STORED: &str = "/ssh-keys/Yw3NKWbEM2aRElRIu7JbT%2FQSpJxzLbLIq8G4WBvXEN0";
+        assert_eq!(ssh_key_path(EXPECTED_KEY_FINGERPRINT), STORED);
+        assert_eq!(
+            ssh_key_path(EXPECTED_KEY_FINGERPRINT.trim_start_matches("SHA256:")),
+            STORED
+        );
     }
 
     #[test]
