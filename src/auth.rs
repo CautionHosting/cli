@@ -814,7 +814,7 @@ pub(crate) async fn register(
         let save_result = client.save_config(session_id.clone(), finish_resp.expires_at.clone());
         finish_resp
             .recovery_codes
-            .present()
+            .present(password_factor)
             .with_context(Ctx::password())?;
         save_result.with_context(Ctx::save_config())?;
 

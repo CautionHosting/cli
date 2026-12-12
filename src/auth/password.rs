@@ -190,9 +190,13 @@ impl Drop for RecoveryCodes {
 }
 
 impl RecoveryCodes {
-    pub(super) fn present(&self) -> Result<(), PasswordError> {
+    pub(super) fn present(&self, factor: PasswordFactor) -> Result<(), PasswordError> {
         if self.0.is_empty() {
-            // Older gateways did not enroll accounts or issue recovery codes.
+            if factor == PasswordFactor::Password {
+                return Err(PasswordError::InvalidCodes {
+                    location: std::panic::Location::caller(),
+                });
+            }
             return Ok(());
         }
         if !interactive() {
@@ -271,6 +275,16 @@ pub(super) fn finish_error(body: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_legacy_registration_may_omit_codes() {
+        let codes = RecoveryCodes::default();
+        codes.present(PasswordFactor::Legacy).unwrap();
+        assert!(matches!(
+            codes.present(PasswordFactor::Password),
+            Err(PasswordError::InvalidCodes { .. })
+        ));
+    }
 
     #[test]
     fn negotiate_password_only_with_exact_supported_header() {
@@ -505,7 +519,7 @@ mod tests {
     fn terminal_driver() {
         let scenario = std::env::var("CAUTION_PASSWORD_AUTH_TEST").unwrap();
         let result = match scenario.as_str() {
-            "recovery" => RecoveryCodes(vec!["ab12-34cd".into()]).present(),
+            "recovery" => RecoveryCodes(vec!["ab12-34cd".into()]).present(PasswordFactor::Password),
             "login" => login_password()
                 .map(|password| assert_eq!(password.unwrap().as_str(), "unique account phrase")),
             "legacy" => login_password().map(|password| assert!(password.is_none())),
