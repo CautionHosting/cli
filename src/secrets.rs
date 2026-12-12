@@ -289,6 +289,18 @@ pub enum WriteSecretFileAtomicallyError {
         location: Location,
     },
 
+    #[error("Failed to create temporary file in {parent} [{location}]")]
+    CreateTmp {
+        #[context(borrow = Path)]
+        parent: PathBuf,
+
+        #[location]
+        location: Location,
+
+        #[source]
+        source: BoxError,
+    },
+
     #[error("Failed to write temporary file {tmp_path} [{location}]")]
     WriteTmp {
         #[context(borrow = Path)]
@@ -329,23 +341,28 @@ fn write_secret_file_atomically(
             });
         }
     };
-    let file_name = match path.file_name().and_then(|name| name.to_str()) {
-        Some(file_name) => file_name,
-        None => {
-            return Err(WriteSecretFileAtomicallyError::InvalidFileName {
-                path: path.to_path_buf(),
-                location: std::panic::Location::caller(),
-            });
-        }
+    if path.file_name().and_then(|name| name.to_str()).is_none() {
+        return Err(WriteSecretFileAtomicallyError::InvalidFileName {
+            path: path.to_path_buf(),
+            location: std::panic::Location::caller(),
+        });
+    }
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
     };
-    let tmp_path = parent.join(format!(".{}.tmp.{}", file_name, std::process::id()));
 
-    fs::write(&tmp_path, content).with_context(Ctx::write_tmp(&tmp_path))?;
+    // Exclusive creation avoids following stale temp symlinks. The file starts
+    // private (0600 on Unix), including while it is being written. Keeping it
+    // beside the destination makes replacement atomic and fixes old broad modes.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).with_context(Ctx::create_tmp(parent))?;
+    tmp.write_all(content.as_bytes())
+        .with_context(Ctx::write_tmp(tmp.path()))?;
 
-    fs::rename(&tmp_path, path)
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&tmp_path);
-        })
+    // Dropping the temporary file cleans it up on either write or persist failure.
+    tmp.persist(path)
+        .map_err(|error| error.error)
         .with_context(Ctx::rename(path))?;
 
     Ok(())
