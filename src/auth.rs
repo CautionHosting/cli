@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod authenticator_info_tests;
 pub(crate) mod cancellation;
+mod password;
 
 use authenticator::{
     Pin, RegisterResult, SignResult, StatusPinUv, StatusUpdate,
@@ -336,6 +337,8 @@ struct RegisterBeginResponse {
 #[derive(Deserialize)]
 struct RegisterFinishResponse {
     expires_at: String,
+    #[serde(default)]
+    recovery_codes: password::RecoveryCodes,
 }
 
 #[derive(Deserialize)]
@@ -606,6 +609,14 @@ pub(crate) async fn claim_username_interactively(
 
 #[derive(Debug, thiserror::Error, CtxError)]
 pub(crate) enum RegisterError {
+    #[error("account password input or recovery-code presentation failed [{location}]")]
+    Password {
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+
     #[error("failed to build HTTP client [{location}]")]
     BuildClient {
         #[location]
@@ -740,8 +751,16 @@ pub(crate) async fn register(
         });
     }
 
+    let password_factor =
+        password::PasswordFactor::from_headers(response.headers()).with_context(Ctx::password())?;
     let begin_resp: RegisterBeginResponse =
         response.json().await.with_context(Ctx::parse_begin())?;
+    let password = match password_factor {
+        password::PasswordFactor::Legacy => None,
+        password::PasswordFactor::Password => {
+            Some(password::registration_password().with_context(Ctx::password())?)
+        }
+    };
     output::verbose(client.verbose, "Registration challenge received");
     output::verbose(
         client.verbose,
@@ -750,22 +769,23 @@ pub(crate) async fn register(
 
     output::verbose(client.verbose, "Creating credential on security key...");
 
-    let mut attestation = make_credential(client, &begin_resp, &client.base_url)
+    let attestation = make_credential(client, &begin_resp, &client.base_url)
         .with_context(Ctx::make_credential())?;
 
     output::success("Credential created on device");
 
-    if let Some(obj) = attestation.as_object_mut() {
-        obj.insert("session".to_string(), serde_json::json!(begin_resp.session));
-    }
-
     output::verbose(client.verbose, "Sending registration finish request...");
     let response = client_local
         .post(format!("{}/auth/register/finish", client.base_url))
-        .json(&attestation)
+        .json(&password::FinishRequest {
+            credential: &attestation,
+            session: &begin_resp.session,
+            password: password.as_ref().map(|password| password.as_str()),
+        })
         .send()
         .await
         .with_context(Ctx::send_finish())?;
+    drop(password);
 
     output::verbose(
         client.verbose,
@@ -789,9 +809,14 @@ pub(crate) async fn register(
             finish_resp.expires_at
         ));
 
-        client
-            .save_config(session_id.clone(), finish_resp.expires_at.clone())
-            .with_context(Ctx::save_config())?;
+        // Save the session first, but still show the one-time codes if config
+        // persistence fails. Never discard recovery material just for a local IO error.
+        let save_result = client.save_config(session_id.clone(), finish_resp.expires_at.clone());
+        finish_resp
+            .recovery_codes
+            .present()
+            .with_context(Ctx::password())?;
+        save_result.with_context(Ctx::save_config())?;
 
         output::success("\nACCOUNT CREATED");
         output::status("You can now:");
@@ -803,7 +828,7 @@ pub(crate) async fn register(
     } else {
         let error = response.text().await.with_context(Ctx::read_error_body())?;
         Err(RegisterError::Failed {
-            message: error,
+            message: password::finish_error(error),
             location: std::panic::Location::caller(),
         })
     }
@@ -1801,6 +1826,14 @@ fn try_make_credential(
 
 #[derive(Debug, thiserror::Error, CtxError)]
 enum PerformLoginError {
+    #[error("failed to collect account password [{location}]")]
+    Password {
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+
     #[error("failed to build HTTP client [{location}]")]
     BuildClient {
         #[location]
@@ -1856,15 +1889,6 @@ enum PerformLoginError {
 
     #[error("failed to parse credential from assertion [{location}]")]
     ParseCredential {
-        #[location]
-        location: Location,
-
-        #[source]
-        source: BoxError,
-    },
-
-    #[error("failed to serialize credential [{location}]")]
-    SerializeCredential {
         #[location]
         location: Location,
 
@@ -1946,7 +1970,15 @@ async fn perform_login(
         });
     }
 
+    let password_factor =
+        password::PasswordFactor::from_headers(response.headers()).with_context(Ctx::password())?;
     let begin_resp: LoginBeginResponse = response.json().await.with_context(Ctx::parse_begin())?;
+    let password = match password_factor {
+        password::PasswordFactor::Legacy => None,
+        password::PasswordFactor::Password => {
+            password::login_password().with_context(Ctx::password())?
+        }
+    };
     output::verbose(client.verbose, "Login challenge received");
     output::verbose(
         client.verbose,
@@ -1958,34 +1990,23 @@ async fn perform_login(
 
     output::status("Assertion created");
 
-    let mut credential: serde_json::Value =
+    let credential: serde_json::Value =
         serde_json::from_slice(&assertion.response_json).with_context(Ctx::parse_credential())?;
 
-    output::verbose(client.verbose, "Credential before adding session:");
-    output::verbose(
-        client.verbose,
-        &serde_json::to_string_pretty(&credential).with_context(Ctx::serialize_credential())?,
-    );
-
-    if let Some(obj) = credential.as_object_mut() {
-        obj.insert("session".to_string(), serde_json::json!(begin_resp.session));
-    }
-
-    output::verbose(
-        client.verbose,
-        "Final payload being sent to /auth/login/finish:",
-    );
-    output::verbose(
-        client.verbose,
-        &serde_json::to_string_pretty(&credential).with_context(Ctx::serialize_credential())?,
-    );
+    // Never log the finish payload: it now carries the independent account password.
+    output::verbose(client.verbose, "Sending login finish request...");
 
     let response = client_local
         .post(format!("{}/auth/login/finish", client.base_url))
-        .json(&credential)
+        .json(&password::FinishRequest {
+            credential: &credential,
+            session: &begin_resp.session,
+            password: password.as_ref().map(|password| password.as_str()),
+        })
         .send()
         .await
         .with_context(Ctx::send_finish())?;
+    drop(password);
 
     if response.status().is_success() {
         // Extract session from Set-Cookie header (not response body)
@@ -2008,10 +2029,10 @@ async fn perform_login(
         let error = response.text().await.with_context(Ctx::read_error_body())?;
         output::verbose(
             client.verbose,
-            format!("Server error response (status {}): {}", status, error),
+            format!("Login finish response status: {status}"),
         );
         Err(PerformLoginError::Failed {
-            message: error,
+            message: password::finish_error(error),
             location: std::panic::Location::caller(),
         })
     }

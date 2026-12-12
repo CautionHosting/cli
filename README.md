@@ -94,6 +94,16 @@ Build identity is `version+<12-character-cli-commit>`. Host builds derive the co
 this checkout. Container builds must pass `--build-arg CAUTION_CLI_GIT_SHA=<full-commit>`.
 The Makefile does this automatically, rather than identifying the CLI as a platform build.
 
+### Authentication
+
+On gateways advertising password support, native `caution register` prompts for
+a hidden, confirmed account password and shows one-time recovery codes on an
+interactive terminal. Native `caution login` asks for that password separately
+from your security-key PIN. Leave it blank only for an account that has not
+enrolled. Older passkey-only gateways keep their existing flow without account-password prompts.
+See [native authentication](docs/native-auth.md) for safe recovery-code handling,
+legacy-account behavior, and the public gateway integration contract.
+
 ### Updates
 
 The CLI checks the selected Platform for version guidance and caches the result
