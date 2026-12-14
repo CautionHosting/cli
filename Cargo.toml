@@ -54,8 +54,8 @@ bootproof-sdk = { git = "https://git.caution.co/public/bootproof.git", rev = "25
 coset = { version = "0.3", features = ["std"] }
 
 # Locksmith (shard sending)
-locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "ab0d2160017dc22860ef0968aa7883cd2c509d11" }
-keymaker-models = { git = "https://git.caution.co/public/locksmith.git", rev = "ab0d2160017dc22860ef0968aa7883cd2c509d11" }
+locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "eb6423867bf8760efa5ec3fafb1d2bb4d71fa785" }
+keymaker-models = { git = "https://git.caution.co/public/locksmith.git", rev = "eb6423867bf8760efa5ec3fafb1d2bb4d71fa785" }
 sequoia-openpgp = { version = "1" }
 
 # Archive handling

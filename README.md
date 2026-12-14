@@ -2,11 +2,10 @@
 
 Command-line interface for [Caution](https://caution.co) to deploy and verify reproducible secure enclaves.
 
-This repository contains the standalone CLI and its bounded local support crates,
-with no platform checkout required. The public source is hosted at
-[public/cli](https://git.caution.co/public/cli). Check that the desired version
-has been published there before relying on it. The original public CLI history,
-[LICENSE](LICENSE), [LICENSES](LICENSES), and source attribution are retained.
+Install the standalone CLI from [public/cli](https://git.caution.co/public/cli).
+You do not need a Platform checkout or any Git submodules. The original public
+CLI history, [LICENSE](LICENSE), [LICENSES](LICENSES), and source attribution
+are retained here.
 
 Standalone builder source archives require CLI **0.2.5 or newer**. If you use
 0.2.4 or older from a platform checkout, upgrade from `public/cli` before
@@ -14,33 +13,28 @@ verifying those archives. Older platform checkouts are not an upgrade source.
 
 ## Installation
 
-We offer multiple ways to install the CLI.
-
-Please choose the installation method that's appropriate for your threat model and use-case.
+Build from reviewed source using your host toolchain, or use the pinned StageX
+build on Linux/x86_64. If a signed binary bundle is available for the version
+you need, [verify it before use](#release-verification-and-reproduction).
 
 ### Prerequisites
 
-Every installation path requires:
+Building and installing from this checkout requires Git, `make`, and Bash.
+The host build also requires Python 3, a current stable Rust toolchain
+(edition 2024), a C compiler, libclang, pkg-config, nettle, GMP, and OpenSSL
+development libraries.
+On Linux, install the libudev and PC/SC development libraries too. On macOS,
+install the Xcode Command Line Tools and the equivalent Homebrew or MacPorts
+development libraries. The dependency check prints platform-specific hints.
 
-- `make`
-- `bash`
-- `python3`
-
-The default installer uses the host toolchain. Install a Rust toolchain supporting
-edition 2024 and the native development dependencies before building. On Linux these
-include clang/libclang, pkg-config, nettle, GMP, OpenSSL, libudev and PC/SC.
-The exact package names depend on your distribution. On macOS use the equivalent
-Homebrew or MacPorts development libraries.
-
-The explicit StageX build is for Linux/x86_64 and requires Docker with Buildx.
+The StageX build requires Docker with Buildx and targets Linux/x86_64.
 
 ### Build Compatibility
 
 The `make install-cli` and `make install-cli-host` targets use the host
-toolchain. This build supports all CLI workflows, including Locksmith shard
-submission through the host PC/SC stack. It is not built through the StageX
-reproducible pipeline, so bit-for-bit reproducibility is not guaranteed or
-verified.
+toolchain. For OpenPGP smartcard workflows, use this build with a working host
+PC/SC stack, including the reader and its drivers. Host builds are not part of
+the StageX reproducible release pipeline.
 
 The `make build-cli` and `make install-cli-stagex` targets use the explicit
 StageX-based build pipeline on Linux/x86_64:
@@ -53,20 +47,7 @@ This build is statically linked with musl. The Locksmith shard-sending flow,
 `caution secret send-shard`, can fail when the PC/SC stack tries to load
 `libpcsclite_real.so.1`, with an error like `Dynamic loading not supported`.
 
-### Blind Trust
-
-> :warning: Before you copy/paste, note that these are *low* security options
-
-If you are on an untrusted machine and are only evaluating our tools, we offer
-easy low security install paths common in the industry.
-
-Note that any time you run an unverified binary off the internet you are
-giving a third party full permission to execute any code they want on your
-system. CDN accounts, git forges, and package repository accounts get
-compromised all the time.`curl ... | sh` style installers are a widely spread
-anti-pattern when it comes to good security practices.
-
-#### From Source
+### From Source
 
 Clone the public source explicitly. You can build and inspect it before choosing
 to install with the local host toolchain:
@@ -74,6 +55,7 @@ to install with the local host toolchain:
 ```sh
 git clone https://git.caution.co/public/cli.git caution-cli
 cd caution-cli
+# Review the source and build inputs before building.
 make build
 # Review the source and out/caution-linux-x86_64 before installing.
 ./utils/install.sh
@@ -84,12 +66,12 @@ use `make install-cli` or the explicit alias `make install-cli-host`. Both
 rebuild before installation, so use `./utils/install.sh` as shown above when
 installing the specific binary you have just reviewed.
 
-`make build` writes `out/caution-linux-x86_64`, the historical path consumed by
-`utils/install.sh`. The output name is retained for installer compatibility even
-for a host build. `make install` rebuilds and installs it as `~/.local/bin/caution`. When run
-directly, `utils/install.sh` finds `out/` relative to its own checkout, not your
-current directory. It only installs an already-built local executable and never
-clones, downloads, or builds one automatically.
+`make build` writes `out/caution-linux-x86_64` by default. The historical
+filename is used even for native builds on other supported machines.
+`make install` builds and installs it as `~/.local/bin/caution`. When run
+directly, `utils/install.sh` copies that local binary from its own checkout,
+not your working directory. It never clones, downloads, or builds a binary.
+Ensure `~/.local/bin` is on your `PATH`, then run `caution --version`.
 
 ### Development
 
@@ -103,9 +85,9 @@ make build-stagex            # Explicit pinned Linux/x86_64 musl build
 The root package intentionally has no `[workspace]` table or inherited dependencies,
 so it can also be a package member of the platform workspace. The local crates live
 under `crates/`. `.cargo/config.toml` declares the public `distrust` registry used by
-the existing keyfork dependencies. Outside a parent workspace, each support crate's
-standalone test/lint commands need its own generated lockfile. Generate and review
-those lockfiles when updating dependencies, then keep them with the root lockfile.
+the existing keyfork dependencies. The root and both support crates have
+checked-in lockfiles. Review changes to the relevant lockfiles when updating
+dependencies so the locked test and lint commands still run.
 Use `CARGO_NET_OFFLINE=true` when running against a prepopulated dependency cache.
 
 Build identity is `version+<12-character-cli-commit>`. Host builds derive the commit from
@@ -114,44 +96,59 @@ The Makefile does this automatically, rather than identifying the CLI as a platf
 
 ### Updates
 
-Once a day the CLI asks the selected platform which version is current, and
-tells you when you're behind. Update hints identify the standalone public source
-and give explicit clone/build commands, not a `git pull` in an unspecified
-checkout:
+The CLI checks the selected Platform for version guidance and caches the result
+for up to 24 hours. It warns when a newer version is advertised. Update hints
+point to the standalone repository and show how to clone and build it:
 
 ```
 git clone https://git.caution.co/public/cli.git caution-cli
+# Review the source and build inputs before building.
 make -C caution-cli build
-# Review the source and built binary, then explicitly install that binary:
+# Review the built binary, then explicitly install it:
 ./caution-cli/utils/install.sh
 ```
 
-When a successful live platform response advertises a minimum newer than the
-running CLI, platform-dependent commands refuse to run until you update. Local
-commands and `verify` only warn, preserving historical offline verification. A cached minimum alone never
-blocks: it must be confirmed live, and network, HTTP, or decoding failures fail
-open. Set `CAUTION_NO_UPDATE_CHECK=1` to turn the check off, including the
-minimum-version block. This is a best-effort compatibility notice, not a security
-gate. Nothing is cloned, built, or installed automatically by the CLI.
+When a live response advertises a minimum newer than the running CLI, commands
+subject to that minimum refuse to run. `caution verify` and local commands such
+as `caution secret inspect` only warn. `caution environment` skips the check.
+A cached minimum never blocks on its own, and a failed live check does not
+block. Set `CAUTION_NO_UPDATE_CHECK=1` to disable both the notice and the
+minimum-version check. The CLI never clones, builds, or installs an update.
 
-An existing standalone checkout may be updated after reviewing its public/cli
-remote and source. An old platform checkout is not the source for standalone
-0.2.5.
+If you already have a standalone checkout, confirm its remote is `public/cli`
+and review the revision you intend to build. Do not update from an old Platform
+checkout.
 
-Run the installer's isolated regression checks with
-`python3 -m unittest discover -s tests -p test_install.py`. They use temporary
-checkout and home fixtures, never a real install location.
+Run the installer's isolated regression checks with `make test-install`. They
+use temporary checkout and home fixtures, never a real install location.
+
+## Verify an application
+
+Run `caution verify` from the intended source checkout. To verify a particular
+deployment, use `caution verify -d <deployment-id>`. To supply the attestation
+endpoint explicitly, use `caution verify --attestation-url <url>`. Application
+verification uses local source by default and saves trusted measurements. The
+older `--from-local` and `--save-pcrs` options are deprecated. See
+[app deployments](docs/app-deployments.md) and
+[hosted service verification](docs/public-components.md).
+
+## Operational workflows
 
 ### CI SSH App Access
 
-`caution apps get` and `caution apps destroy` normally require a logged-in
-session. CI jobs can use SSH-signed API access for those two commands after the
-public key has been registered with `caution ssh-keys add`.
+`caution apps get`, `caution destroy`, and its compatibility form
+`caution apps destroy` normally require a logged-in session. CI jobs can use
+SSH-signed API access after the public key has been registered with
+`caution ssh-keys add`.
+
+Use `caution ssh-keys list` to find a registered key. To revoke it, pass the
+fingerprint shown there, including `SHA256:`, to `caution ssh-keys remove` and
+approve the removal with a passkey.
 
 ```sh
 export CAUTION_SSH_SIGNING_KEY=/path/to/id_ed25519
 caution apps get <app-id> --this-is-a-ci-machine
-caution apps destroy <app-id> --force --this-is-a-ci-machine
+caution destroy <app-id> --force --this-is-a-ci-machine
 ```
 
 For apps on the deployments lifecycle, `apps get` and `apps destroy` also take
@@ -164,18 +161,23 @@ caution apps get <app-id> -d <deployment-id> --this-is-a-ci-machine
 caution apps destroy <app-id> -d <deployment-id> --force --this-is-a-ci-machine
 ```
 
-Without `--this-is-a-ci-machine`, `-d` needs only the deployment ID: the app is
-derived from it, whatever app the checkout is linked to, and an explicit app ID
-must match. `caution verify -d <deployment-id>` stores that deployment's trust
+Without `--this-is-a-ci-machine`, a full deployment UUID is sufficient: the app
+is derived from it, whatever app the checkout is linked to, and an explicit app
+ID must match. A unique deployment prefix of at least 8 characters instead needs
+an explicit app or a linked checkout and resolves only within that app.
+`caution verify -d <deployment-id>` stores that deployment's trust
 in `.caution/deployments/<deployment-id>/trusted_hashes.json`. When several
 deployments run, bare `caution verify` requires `-d`. `caution apps
 switch -d <deployment-id>` makes a deployment live and always needs a passkey,
 so it has no CI form.
 
 `--this-is-a-ci-machine` is intentionally explicit. Local development should use
-the normal login flow. If `CAUTION_SSH_SIGNING_KEY` is unset, the CLI checks
-`GIT_SSH_COMMAND`, `git config core.sshCommand`, and then default `~/.ssh/id_*`
-keys when a `caution` git remote exists.
+the normal login flow. `--force` skips the destruction confirmation, not ownership
+checks, and never permits destroying the live deployment individually. Signing
+identity discovery checks existing paths from `CAUTION_SSH_SIGNING_KEY`,
+`GIT_SSH_COMMAND`, and `git config core.sshCommand`, in that order. With a
+`caution` git remote, it then checks `~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, and
+`~/.ssh/id_rsa`.
 
 ### BYOC Initialization and Redeployment
 
@@ -185,6 +187,10 @@ app network at initialization, then compute on deployment. Non-owner members
 need explicit RBAC grants for the relevant BYOC routes, not just membership.
 Authorized users do not need AWS credentials or Docker when an active environment
 is registered. Environment bootstrap, registration and retirement require an owner.
+An active plan or current BYOC trial with app capacity is also required. Initial
+bootstrap can register AWS resources before app admission is checked;
+after resolving admission, retry the same initialization rather than bootstrapping
+another environment.
 
 ```sh
 caution init --byoc
@@ -261,6 +267,10 @@ A network remains while another app depends on it; cleanup removes it after the
 last dependent app, and redeployment recreates it. Retained resources may continue
 incurring AWS charges.
 
+Do not use `--force-delete` for normal redeployment: it can bypass cloud cleanup
+failure after managed DNS withdrawal and leave resources behind. A successful
+forced metadata deletion is not evidence that cloud cleanup completed.
+
 `caution teardown --environment <credential-uuid>` previews full **legacy v1 AWS
 BYOC environment cleanup**. Select the organization-owned cloud credential UUID
 shown by `caution credentials list`, not an app ID, deployment ID, or credential
@@ -272,13 +282,14 @@ only from the API, never from checkout state or a user-selected provider. Legacy
 `--local` selectors fail closed, even when combined with an environment UUID.
 
 Loss of ownership tags on expected network or launch-template resources is a
-blocker, not proof that cleanup is complete. CLI 0.2.1 additionally supports an
+blocker, not proof that cleanup is complete. The CLI also supports an
 explicit `network_owned: false` handoff/receipt from the compatible platform:
 the customer VPC, subnets and network infrastructure are retained and displayed
 separately from destructive targets. Missing ownership metadata keeps the prior
 tag checks. This preservation flag is compared across preview, retirement and
 execution, and the retained-network snapshot is bound to the approved plan hash.
-Use the matching setup image.
+The CLI pins the compatible setup image by digest; republishing `:latest` does
+not update the image an installed CLI uses.
 
 Both preview and execution require a logged-in **user session**, Docker, and
 explicit **customer-controlled local AWS credentials**. Organization access tokens
@@ -297,6 +308,10 @@ caution teardown --environment <credential-uuid>
 ```
 
 Review the printed destructive AWS resource manifest, selected scope, and SHA256.
+Execution can irreversibly delete the selected resources, including contents of
+a dedicated artifact bucket. The CLI refreshes the approved cleanup image and
+uses its immutable image ID for both phases; a failed refresh never falls back
+to a cached image.
 The human inventory includes resource kinds, IDs, regions, and implicit VPC
 defaults. It deliberately omits credential-bearing IAM details and arbitrary AWS
 tags. The digest covers the complete engine manifest, including dependency
@@ -395,10 +410,25 @@ it. Each file must contain exactly one public certificate and be no larger than
 ### Quorum initialization
 
 `caution secret init` creates a hosted v1 quorum; `new` remains an alias.
-Use `--keymaker-url` for direct PGP-only creation. WebAuthn and mixed quorums
+Use `--keymaker-url` for direct PGP-only creation; `KEYMAKER_URL` also selects
+direct mode, so unset it for hosted creation. WebAuthn and mixed quorums
 use Platform mediation. Caution-backed holders need 1–64 registered credentials
 and at least one passkey verified with PIN/biometrics. Existing passkeys can be
 verified under Dashboard → Authentication → Verify for quorum approval. See [selection, trust policies and dependency limits](docs/org-user-quorums.md).
+
+For example, select two registered organization holders and require both:
+
+```sh
+env -u KEYMAKER_URL caution secret init \
+  --holder alice=external-pgp --holder bob=webauthn --threshold 2
+```
+
+Review the selected holders and independently verify Keymaker trust when prompted,
+or supply `--keymaker-pcr-policy <verified-policy-path>`. Never copy trusted
+measurements from the service being verified. Creation saves the complete bundle
+and accepted policy as `.caution/quorum-bundle.json` and
+`.caution/keymaker-pcr-policy.json`. Retain that matching historical policy with
+the bundle. A holder with several passkeys still contributes only one share.
 
 If direct generation succeeds but its Platform upload fails, keep the saved
 bundle and retry its upload with:
@@ -419,58 +449,75 @@ uploads from racing. ImportedV0 continues to use `import-legacy --upload`.
 
 ### Encrypt Env Secrets
 
-After generating a quorum bundle with Keymaker, encrypt local `.env` values into
-the layout consumed by Caution deployments:
+After creating or downloading a quorum bundle and its matching verified policy,
+encrypt local `.env` values into the layout consumed by Caution deployments.
+Do not create another quorum merely to encrypt values for an existing bundle:
 
 ```sh
-caution secret init keyring.asc --threshold 2 --max 4 \
-  --keymaker-pcr-policy keymaker-policy.json
-caution secrets encrypt
+caution secret encrypt
 ```
 
-By default, `caution secrets encrypt` reads `.env`, extracts the recipient
-public key from `.caution/quorum-bundle.json`, and writes one armored OpenPGP
-message per non-empty env value to `.caution/secrets/<KEY>.asc`.
+`secrets` remains an alias for `secret`. By default, `caution secret encrypt`
+reads `.env`, verifies the V1 bundle against trusted Keymaker policy, extracts the
+recipient public key from `.caution/quorum-bundle.json`, and writes one armored
+OpenPGP message per non-empty env value to `.caution/secrets/<KEY>.asc`. Env parsing
+never executes shell commands or expands variables. Keep plaintext env files and
+private keyrings out of Git.
 
 Encrypt only selected keys:
 
 ```sh
-caution secrets encrypt PRIVATE_KEY WEB3_RPC_ENDPOINT
+caution secret encrypt PRIVATE_KEY WEB3_RPC_ENDPOINT
 ```
 
 Override paths when needed:
 
 ```sh
-caution secrets encrypt \
+caution secret encrypt \
   --env-file ./prod.env \
   --bundle ./.caution/quorum-bundle.json \
   --secrets-dir ./.caution/secrets
 ```
 
+Encryption alone does not package secrets into the enclave. Include the complete
+bundle, matching policy and encrypted files in the final application image, and
+reference the values with `env::vault` in `caution.hcl`. Do not use `build.binary`,
+which discards those additional files. See the focused
+[application secret setup](docs/secrets-operations.md) for image paths and modes.
+
 ### Releasing shares to a deployment
 
-For an app on the deployments lifecycle, release to the exact deployment:
+For an app on the deployments lifecycle, use a checkout at the intended
+deployment's commit. Each holder verifies and releases separately to that exact
+deployment before switching traffic:
 
 ```sh
 caution verify -d <deployment>
 caution secret send-shard -d <deployment>
 ```
 
+Use `--holder <username-or-fingerprint>` to select a holder, and `--qr` for browser
+passkey approval under that holder's own login. Compare the CLI and browser
+approval details and codes before approving, then wait for the destination's
+acknowledgement, not just browser approval. See [holder approval](docs/share-recovery.md).
+
 `send-shard -d` resolves the deployment's endpoint from the API on every run,
 checks its attestation against `.caution/deployments/<deployment>/trusted_hashes.json`
 (written by `verify -d`) and uses the quorum bundle recorded for its commit. An
 explicit `--bundle` must match that bundle; if none was recorded, `--bundle` is
 required. With several running deployments, bare `verify` and `send-shard` refuse
-and require `-d`. See [app deployments](docs/app-deployments.md).
+and require `-d`. After the threshold of distinct holders is reached, use
+`caution apps switch -d <deployment>` to move traffic, with passkey approval.
+Candidates remain running and can incur charges. An enclave-TLS candidate can
+report PCRs verified while application TLS is still pending; verify again after
+the switch and certificate issuance. See [app deployments](docs/app-deployments.md).
 
 ## Release verification and reproduction
 
-Look for release bundles under **Releases** in the `public/cli` Forgejo repository.
-Each published version's attachments contain artifacts, `manifest.txt`,
-`release.env` and per-signer signatures. A source tag or checkout alone is not a
-published binary release. If a version has no bundle attachments, use the source
-build instructions above. The helpers below operate locally and do not upload
-bundles.
+Look for signed binary bundles on the [public CLI Releases page](https://git.caution.co/public/cli/releases).
+A source tag or checkout alone is not a published binary release. If the
+version you need has no binary bundle, use the source build instructions above.
+The helpers below operate locally and do not upload bundles.
 
 ### Moderate Trust
 
@@ -482,19 +529,21 @@ on any one builder. Check the actual signatures rather than assuming a release
 has a particular number of them. See [Reproducible Builds](https://reproducible-builds.org/)
 for the underlying practices.
 
-For a reviewed release bundle, put the metadata, signatures, and available
-artifacts in a directory and run:
+For a reviewed release bundle, put `manifest.txt`, `release.env`, the detached
+`manifest.<fingerprint>.asc` signatures, and the artifacts you intend to use in
+one directory. Make the independently verified public keys available to GPG,
+then run:
 
 ```sh
 make verify-cli RELEASE_DIR=/path/to/reviewed-release
 ```
 
-The command checks all present assets against `manifest.txt` and verifies every
-matching signature with GPG. It requires at least one signature, but does not
-establish signer identity or enforce a signer threshold. Review GPG's reported
-signers against independently verified fingerprints. Missing assets are not
-checked. In particular, if the executable is absent, verification covers the
-signed metadata only, not the binary.
+The command checks the release assets present in the directory against
+`manifest.txt` and verifies every matching signature with GPG. It requires at
+least one signature, but does not establish signer identity or enforce a signer
+threshold. Review GPG's reported signers against independently verified
+fingerprints. Missing assets are not checked. If the executable is absent,
+verification covers the signed metadata only, not the binary.
 
 ### Zero Trust
 
@@ -526,29 +575,28 @@ From a clean, reviewed checkout on Linux/x86_64 with Docker Buildx:
 make check-release
 make release-cli
 make sign-cli
+make verify-cli
 ```
 
 The release command builds the committed `HEAD` and writes a new bundle to
 `out/release/`, or to the explicitly supplied `RELEASE_DIR`. It refuses an
 existing destination and requires `SOURCE_DATE_EPOCH=1`. The bundle contains
 the binary, source archive, release metadata, lockfile, Containerfile, and a
-SHA256 manifest. Signing uses Git's `user.signingkey` and creates a detached
-manifest signature named for the primary key fingerprint. Use the same
+SHA-256 manifest. Signing uses GPG with Git's `user.signingkey` and creates a
+detached manifest signature named for the primary key fingerprint. Use the same
 `RELEASE_DIR` for each command when overriding the default. These commands do
 not commit, tag, or upload a release. Obtain independent reproduction and
 signature review before treating any bundle as trusted.
 
 ### Historical signer references
 
-The following identity references are retained from the original public CLI README.
-Verify current ownership independently before trusting a release signature.
+These historical references are not a current signer allowlist. Verify the
+fingerprints of the actual release signers independently before trusting them.
 
 | Name           | PGP Fingerprint |
 | -------------- | --------------- |
-| Lance Vick     | [6B61 ECD7 6088 748C 7059 0D55 E90A 4013 36C8 AAA9](https://keyoxide.org/6B61ECD76088748C70590D55E90A401336C8AAA9) |
 | Anton Livaja   | [F4BF 5C81 EC78 A5DD 341C 91EE DC4B 7D1F 52E0 BA4D](https://keyoxide.org/F4BF5C81EC78A5DD341C91EEDC4B7D1F52E0BA4D) |
 | Ryan Heywood   | [8882 3A75 ECAA 786B 0FF3 8B14 8E40 1478 A3FB EF72](https://keyoxide.org/88823A75ECAA786B0FF38B148E401478A3FBEF72) |
-| Daniel Grove   | [C92F E5A3 FBD5 8DD3 EC5A A26B B101 16B8 193F 2DBD](https://keyoxide.org/C92FE5A3FBD58DD3EC5AA26BB10116B8193F2DBD) |
 
 ## Legacy PGP bundles
 

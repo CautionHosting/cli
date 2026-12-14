@@ -1855,6 +1855,29 @@ fn connection_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
     }
 }
 
+/// What to tell the user about the transport that carried an accepted share. Only a receiver built
+/// before X-Wing gets a notice; the share still went through, over classical X25519.
+fn transport_notice(transport: locksmith::transport::Transport) -> Option<&'static str> {
+    use locksmith::transport::Transport;
+    match transport {
+        Transport::XWing => None,
+        Transport::LegacyX25519 => Some(
+            "warning: this receiver predates X-Wing; the share was sent over classical X25519. \
+             Redeploy the application to get post-quantum transport.",
+        ),
+    }
+}
+
+/// The `-v` line naming the transport of an accepted share, so a holder can confirm X-Wing instead
+/// of inferring it from a missing warning (an older CLI prints no warning either).
+fn transport_label(transport: locksmith::transport::Transport) -> String {
+    use locksmith::transport::{SUITE, Transport};
+    match transport {
+        Transport::XWing => format!("transport: X-Wing ({SUITE})"),
+        Transport::LegacyX25519 => "transport: legacy X25519".to_owned(),
+    }
+}
+
 fn share_acceptance_message(remaining: u8) -> String {
     match remaining {
         0 => "Quorum reconstructed successfully.".to_owned(),
@@ -2306,6 +2329,7 @@ pub async fn send_shard(
             generation_time,
         )
         .await
+        .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     } else {
         summary.print(None);
@@ -2318,9 +2342,10 @@ pub async fn send_shard(
             Some(holder),
         )
         .await
+        .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     };
-    let status = status.map_err(|source| {
+    let (status, transport) = status.map_err(|source| {
         if connection_closed(source.as_ref()) {
             SendShardError::ConnectionClosed {
                 location: std::panic::Location::caller(),
@@ -2338,6 +2363,10 @@ pub async fn send_shard(
     match status {
         locksmith::models::SendSignedEncryptedShardResponse::Accepted { remaining } => {
             output::success(share_acceptance_message(remaining));
+            output::verbose(client.verbose, transport_label(transport));
+            if let Some(notice) = transport_notice(transport) {
+                output::warning(notice);
+            }
         }
         locksmith::models::SendSignedEncryptedShardResponse::Rejected { reason } => {
             return Err(SendShardError::ShardRejected {
@@ -2639,7 +2668,7 @@ mod tests {
                 assert_eq!(&frame[..32], &Sha256::digest(&frame[32..])[..]);
                 let request: locksmith::models::GeneratePublicKeyRequest =
                     serde_json::from_slice(&frame[32..]).unwrap();
-                assert_eq!(hex::decode(request.nonce).unwrap().len(), 12);
+                assert_eq!(hex::decode(request.nonce).unwrap().len(), 32);
             })
             .await
             .unwrap();
