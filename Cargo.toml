@@ -14,21 +14,21 @@ name = "caution"
 path = "src/bin/caution.rs"
 
 [dependencies]
-webauthn-rs-proto = "0.5.5"
+webauthn-rs-proto = "0.6.0"
 # Explicit versions mirror the source platform's workspace dependencies.
 thiserror = "1"
-dterror = "0.3"
-reqwest = { version = "0.12", features = ["json", "cookies"] }
+dterror = "0.4"
+reqwest = { version = "0.13", features = ["json", "cookies"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-base64 = "0.22"
-sha2 = "0.10"
+base64 = "0.23"
+sha2 = "0.11"
 hex = "0.4"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1"
 tempfile = "3.8"
 uuid = { version = "1.0", features = ["v4", "serde"] }
-rand = "0.8"
+rand = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 url = "2"
@@ -41,17 +41,17 @@ enclave-builder = { git = "https://git.caution.co/public/enclave-builder.git", r
 clap = { version = "4.5", features = ["derive", "env"] }
 serde_cbor = "0.11"
 authenticator = { version = "0.5", features = ["crypto_openssl"], default-features = false }
-qrcode = "0.14"
+qrcode = "0.15"
 rpassword = "7.3"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 shlex = "1.3"
 zeroize = "1"
-indicatif = "0.17"
+indicatif = "0.18"
 semver = "1"
 
 # Attestation verification
 bootproof-sdk = { git = "https://git.caution.co/public/bootproof.git", rev = "2590edb0f23cae6589bc73cc8324673023ac1deb" }
-coset = { version = "0.3", features = ["std"] }
+coset = { version = "0.4", features = ["std"] }
 
 # Locksmith (shard sending)
 locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "eb6423867bf8760efa5ec3fafb1d2bb4d71fa785" }
@@ -63,7 +63,7 @@ flate2 = "1.0"
 tar = "0.4"
 caution-environment-heuristics = { version = "0.1.0", path = "crates/environment-heuristics" }
 caution-config = { version = "0.1.0", path = "crates/caution-config" }
-hcl-rs = { version = "0.19.7", features = ["perf"] }
+hcl-rs = { version = "0.20.0", features = ["perf"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -77,5 +77,5 @@ e2e-testing-unsafe = ["locksmith/unsafe-e2e"]
 
 [dev-dependencies]
 axum = "0.8"
-tower = "0.4"
+tower = "0.5"
 keyfork-shard = { version = "0.4", registry = "distrust", default-features = false, features = ["openpgp"] }
