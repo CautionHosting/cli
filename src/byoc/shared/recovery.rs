@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 #[cfg(any(target_os = "linux", test))]
-use std::process::ExitStatus;
+use std::process::Output;
 
 use dterror::ResultExt;
 use rustix::fs::{self as fd, AtFlags, FlockOperation, Mode, OFlags};
@@ -133,12 +133,14 @@ impl Recovery {
         use SharedInitErrorCtx as Ctx;
         let mut directory =
             File::open("/").with_context(Ctx::operation("open Docker mount filesystem root"))?;
+        let mut walked = PathBuf::from("/");
         for component in self.path.components() {
             let name = match component {
                 Component::RootDir => continue,
                 Component::Normal(name) => name,
                 _ => return Err(refused("Unsafe Docker bootstrap mount component")),
             };
+            walked.push(name);
             directory = fd::openat(
                 &directory,
                 name,
@@ -152,15 +154,11 @@ impl Recovery {
             let metadata = directory
                 .metadata()
                 .with_context(Ctx::operation("verify Docker mount ancestor ownership"))?;
-            let trusted_owner =
-                metadata.uid() == 0 || metadata.uid() == rustix::process::geteuid().as_raw();
-            let protected = metadata.mode() & 0o022 == 0
-                || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0);
-            if !trusted_owner || !protected {
-                crate::output::warning(format!(
-                    "Not private: a component of {} is owned by another user or writable by its group or others (for example ~/.config under umask 002). Make it private with chmod go-w, or use another configuration directory.",
-                    self.path.display()
-                ));
+            let caller = rustix::process::geteuid().as_raw();
+            if let Some(problem) =
+                untrusted_component(&walked, metadata.uid(), metadata.mode(), caller)
+            {
+                crate::output::warning(problem);
                 return Err(refused(
                     "The Docker bootstrap mount has an untrusted or writable ancestor. Use a private configuration directory",
                 ));
@@ -215,12 +213,48 @@ impl Recovery {
     }
 }
 
-/// True only when Docker itself failed (exit status 125, so the image never
-/// ran) and its error names this bind source, as runc 1.5 does for a
-/// `/proc/<pid>/fd/<fd>` source. The output is inspected, never printed.
+/// Why another user could replace what is below this directory, and the fix, or
+/// `None` when only root and the caller can. `chmod` is suggested only where the
+/// caller owns the directory and its mode is the problem.
+fn untrusted_component(path: &Path, owner: u32, mode: u32, caller: u32) -> Option<String> {
+    let writable = mode & 0o022 != 0;
+    let shown = path.display().to_string();
+    let shown = shlex::try_quote(&shown).unwrap_or_else(|_| format!("{shown:?}").into());
+    if owner != 0 && owner != caller {
+        return Some(format!(
+            "Not private: {shown} is owned by another user. Use another configuration directory."
+        ));
+    }
+    if !writable || (owner == 0 && mode & 0o1000 != 0) {
+        return None;
+    }
+    Some(if owner == caller {
+        format!(
+            "Not private: {shown} is writable by its group or others. Make it private with: chmod go-w {shown}"
+        )
+    } else {
+        format!(
+            "Not private: {shown} is owned by root and writable by its group or others. Use another configuration directory."
+        )
+    })
+}
+
+/// True only for the error Docker prints when runc refuses to mount exactly this
+/// source at `/out`, as runc 1.5 does for `/proc/<pid>/fd/<fd>`. runc mounts
+/// before it executes the image, so the image never ran. Exit status 125 alone
+/// does not show that: `docker run` also forwards the container's own status.
+/// Anything else is ambiguous and must not be retried. The output is inspected,
+/// never printed.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn runtime_refused_source(status: ExitStatus, stderr: &[u8], source: &str) -> bool {
-    status.code() == Some(125) && String::from_utf8_lossy(stderr).contains(source)
+pub(super) fn runtime_refused_source(output: &Output, source: &str) -> bool {
+    let refusal = format!(": error mounting \"{source}\" to rootfs at \"/out\": ");
+    output.status.code() == Some(125)
+        && output.stdout.is_empty()
+        && String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+            line.starts_with("docker: Error response from daemon: ")
+                && line.contains(": runc create failed: ")
+                && line.contains(&refusal)
+        })
 }
 
 fn validate_file(file: &File) -> Result<(), SharedInitError> {
@@ -299,26 +333,53 @@ mod tests {
         (directory, path)
     }
 
-    #[test]
-    fn only_a_runtime_refusal_naming_the_source_falls_back() {
+    /// Docker 29.10.2 with runc 1.5.3, captured from a real refusal; only the
+    /// pid is changed.
+    const REFUSAL: &str = "docker: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: error mounting \"/proc/42/fd/9\" to rootfs at \"/out\": mount src=/proc/42/fd/9, dst=/out, dstFd=/proc/thread-self/fd/11, flags=MS_BIND|MS_REC: invalid argument\n\nRun 'docker run --help' for more information\n";
+
+    fn refused_source(code: i32, stdout: &str, stderr: &str) -> bool {
         use std::os::unix::process::ExitStatusExt;
-        let source = "/proc/42/fd/9";
-        let refused = b"docker: Error response from daemon: ... error mounting \"/proc/42/fd/9\" to rootfs at \"/out\": invalid argument";
-        assert!(runtime_refused_source(
-            ExitStatus::from_raw(125 << 8),
-            refused,
-            source
-        ));
-        assert!(!runtime_refused_source(
-            ExitStatus::from_raw(125 << 8),
-            b"daemon not running",
-            source
-        ));
-        assert!(!runtime_refused_source(
-            ExitStatus::from_raw(1 << 8),
-            refused,
-            source
-        ));
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        runtime_refused_source(&output, "/proc/42/fd/9")
+    }
+
+    #[test]
+    fn only_the_exact_runtime_mount_refusal_falls_back() {
+        assert!(refused_source(125, "", REFUSAL));
+        assert!(!refused_source(1, "", REFUSAL));
+        // Output from the image means it ran.
+        assert!(!refused_source(125, "bootstrapping", REFUSAL));
+        for ambiguous in [
+            "",
+            "docker: Cannot connect to the Docker daemon",
+            "unrelated diagnostic: /proc/42/fd/9",
+            "error mounting \"/proc/42/fd/9\" to rootfs at \"/out\": invalid argument",
+            &REFUSAL.replace("/proc/42/fd/9", "/proc/42/fd/90"),
+            &REFUSAL.replace("\"/out\"", "\"/output\""),
+        ] {
+            assert!(!refused_source(125, "", ambiguous), "{ambiguous}");
+        }
+    }
+
+    #[test]
+    fn an_untrusted_component_is_named_with_a_fix_that_works() {
+        let path = Path::new("/home/me/my config");
+        let problem = |owner, mode| untrusted_component(path, owner, mode, 1000);
+        assert_eq!(problem(1000, 0o755), None);
+        assert_eq!(problem(0, 0o755), None);
+        assert_eq!(problem(0, 0o1777), None);
+        let own = problem(1000, 0o775).unwrap();
+        assert!(own.ends_with("chmod go-w '/home/me/my config'"), "{own}");
+        // The caller cannot chmod these.
+        for (owner, mode) in [(0, 0o775), (1001, 0o755), (1001, 0o777)] {
+            let other = problem(owner, mode).unwrap();
+            assert!(other.contains("'/home/me/my config'"), "{other}");
+            assert!(!other.contains("chmod"), "{other}");
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -650,11 +650,12 @@ fn bootstrap(
     #[cfg(not(target_os = "linux"))]
     let (result, named) = (run(&first_source)?, true);
     // runc 1.5 refuses /proc/<pid>/fd bind sources before the image runs; only
-    // then retry once with the verified host path.
+    // that exact refusal is retried, once, with the verified host path. After any
+    // other failure the image may have changed AWS, so it must not run again here.
     #[cfg(target_os = "linux")]
     let (result, named) = {
         let first = run(&first_source)?;
-        if recovery::runtime_refused_source(first.status, &first.stderr, &first_source) {
+        if recovery::runtime_refused_source(&first, &first_source) {
             (run(&recovery.named_source()?)?, true)
         } else {
             (first, false)
@@ -667,7 +668,7 @@ fn bootstrap(
     }
     if result.status.code() == Some(125) {
         return Err(refused(
-            "Docker could not start the environment bootstrap container (a Docker or container-runtime error, such as a rejected volume mount). Private recovery files were retained. Retry the same command with the same environment ID",
+            "The environment bootstrap container failed with exit status 125. This is usually a Docker or container-runtime error, such as a rejected volume mount, but the bootstrap may have started. Private recovery files were retained. Retry the same command with the same environment ID",
         ));
     }
     // Neither stdout nor stderr is forwarded, including failure output. Older
