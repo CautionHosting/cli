@@ -3,11 +3,11 @@
 
 [package]
 name = "cli"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 
 [package.metadata.caution]
-min-version = "0.2.5"
+min-version = "0.2.7"
 
 [[bin]]
 name = "caution"
