@@ -11,6 +11,17 @@ Standalone builder source archives require CLI **0.2.5 or newer**. If you use
 0.2.4 or older from a platform checkout, upgrade from `public/cli` before
 verifying those archives. Older platform checkouts are not an upgrade source.
 
+## Upgrade notes (unreleased)
+
+The `caution.hcl` parser now rejects duplicate object keys and the string
+escapes `\/` and `\b`. Keep only the intended value for each key (previously
+the last value won), write `/` directly, and use `\u0008` for a backspace.
+Run `caution apps build --lint` in your app directory before deploying.
+
+Platform maintainers: when advancing the CLI submodule, update the Platform
+workspace lockfile in the same change. The shared `caution-config` crate now
+uses `hcl-rs` 0.20 and `dterror` 0.4. Verify the build with `--locked`.
+
 ## Installation
 
 Build from reviewed source using your host toolchain, or use the pinned StageX
