@@ -492,8 +492,19 @@ fn encrypt_env_file(
         }
     }
 
-    let env_text = match fs::read_to_string(env_file) {
-        Ok(text) => text,
+    fn require_regular_file(path: &Path) -> std::io::Result<()> {
+        if path.metadata()?.is_file() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ))
+        }
+    }
+
+    match require_regular_file(env_file) {
+        Ok(()) => {}
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return Err(EncryptEnvFileError::MissingEnvFile {
                 env_file: env_file.to_path_buf(),
@@ -501,9 +512,9 @@ fn encrypt_env_file(
             });
         }
         Err(source) => return Err(source).with_context(Ctx::read_env_file(env_file)),
-    };
-    let bundle_text = match fs::read_to_string(bundle_file) {
-        Ok(text) => text,
+    }
+    match require_regular_file(bundle_file) {
+        Ok(()) => {}
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return Err(EncryptEnvFileError::MissingBundleFile {
                 bundle_file: bundle_file.to_path_buf(),
@@ -511,7 +522,9 @@ fn encrypt_env_file(
             });
         }
         Err(source) => return Err(source).with_context(Ctx::read_bundle_file(bundle_file)),
-    };
+    }
+
+    let env_text = fs::read_to_string(env_file).with_context(Ctx::read_env_file(env_file))?;
     let assignments = parse_env_assignments(&env_text);
     let requested: HashSet<&str> = requested_keys.iter().map(String::as_str).collect();
 
@@ -536,6 +549,8 @@ fn encrypt_env_file(
         }
     }
 
+    let bundle_text =
+        fs::read_to_string(bundle_file).with_context(Ctx::read_bundle_file(bundle_file))?;
     let (public_key, legacy) = parse_quorum_bundle_public_key(&bundle_text, allow_legacy, client)
         .with_context(Ctx::parse_bundle(bundle_file))?;
     let recipient = load_recipient_cert(&public_key).with_context(Ctx::load_recipient())?;
@@ -1516,7 +1531,7 @@ pub enum SendShardError {
     },
 
     #[error(
-        "No quorum bundle found locally or on Caution. Select an existing bundle with --bundle <PATH>, or create a new quorum with `caution secret init` [{location}]"
+        "No quorum bundle found locally or on Caution. Retrieve the saved bundle for this app, then retry with --bundle <PATH>. No share was sent [{location}]"
     )]
     NoBundleFound {
         #[location]
