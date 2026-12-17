@@ -438,16 +438,59 @@ async fn discovery_retries_pending_but_rejects_redirects_and_large_bodies() {
 mod rollover;
 
 #[test]
-fn saved_trust_reuse_requires_a_matching_endpoint() {
-    for input in ["", "1"] {
-        assert_eq!(action(input, true), Some(Action::Reuse));
+fn project_pinning_requires_matching_keymaker_trust() {
+    use Action::*;
+    assert_eq!(
+        actions(Service::Keymaker, true),
+        [Reuse, Print, SaveProject, Reproduce, Cancel]
+    );
+    assert_eq!(
+        actions(Service::KeyService, true),
+        [Reuse, Print, Reproduce, Cancel]
+    );
+    for service in [Service::Keymaker, Service::KeyService] {
+        assert_eq!(actions(service, false), [Print, Reproduce, Cancel]);
     }
-    assert_eq!(action("", false), Some(Action::Cancel));
-    assert_eq!(action("1", false), None);
-    for matching in [true, false] {
-        assert_eq!(action("2", matching), Some(Action::Print));
-        assert_eq!(action("3", matching), Some(Action::Reproduce));
-        assert_eq!(action("4", matching), Some(Action::Cancel));
-        assert_eq!(action("invalid", matching), None);
-    }
+}
+
+#[test]
+fn project_copy_is_policy_only_and_requires_approval_to_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = record("https://platform.example.com", Service::Keymaker);
+    let path = dir.path().join(PROJECT_POLICY);
+    save_project_policy(dir.path(), &saved, |_| panic!("no overwrite")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+        saved.policy
+    );
+    fs::write(&path, "original").unwrap();
+    assert!(save_project_policy(dir.path(), &saved, |_| Err(Error::invalid("cancelled"))).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    save_project_policy(dir.path(), &saved, |_| Ok(())).unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap().trim(),
+        saved.policy_text().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_copy_refuses_symlinked_directory_or_policy() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let saved = record("https://platform.example.com", Service::Keymaker);
+    let outside = tempfile::tempdir().unwrap();
+    let local = dir.path().join(".caution");
+    symlink(outside.path(), &local).unwrap();
+    assert!(save_project_policy(dir.path(), &saved, |_| Ok(())).is_err());
+    assert_eq!(outside.path().read_dir().unwrap().count(), 0);
+    fs::remove_file(&local).unwrap();
+    fs::create_dir(&local).unwrap();
+    symlink(
+        outside.path().join("other"),
+        dir.path().join(PROJECT_POLICY),
+    )
+    .unwrap();
+    assert!(save_project_policy(dir.path(), &saved, |_| Ok(())).is_err());
+    assert_eq!(outside.path().read_dir().unwrap().count(), 0);
 }

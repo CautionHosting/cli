@@ -29,8 +29,16 @@ These commands print only the policy JSON or the absolute path of the saved
 trust record, respectively. Both work with `key-service` too. The record is
 shared by projects using the selected Platform. It is not itself a policy file.
 For Keymaker, `KEYMAKER_PCR_POLICY_PATH` or `.caution/keymaker-pcr-policy.json`
-can override saved trust. Interactive verification shows the override path but
-never replaces that file. The print flags always inspect the Platform record.
+can override saved trust. The print flags always inspect the Platform record.
+
+For a matching Keymaker endpoint, choose **Save policy to
+`.caution/keymaker-pcr-policy.json`** from the project root to pin a copy of
+just the saved policy. Replacing an existing file requires confirmation. The
+project copy takes precedence over saved Platform trust and **does not update
+automatically** when Platform trust changes. Choose Save again to refresh it.
+An explicit `--keymaker-pcr-policy` takes precedence over
+`KEYMAKER_PCR_POLICY_PATH`, which takes precedence over the project copy.
+This does not create a quorum bundle.
 
 Follow the prompts and use independently verified policies when supplied. Do not
 copy trusted measurements from the endpoint being verified. Service trust is

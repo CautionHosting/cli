@@ -375,50 +375,122 @@ fn show_override(service: Service) -> Result<(), Error> {
         let path =
             std::path::absolute(path).with_context(Ctx::new("resolve policy override path"))?;
         output::warning(format_args!(
-            "Policy override: {} takes precedence over saved trust. This command will not change it.",
+            "Policy override: {} takes precedence over saved trust. Updating Platform trust does not update this file.",
             terminal_label(&path.display().to_string())
         ));
     }
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+const PROJECT_POLICY: &str = ".caution/keymaker-pcr-policy.json";
+
+fn save_project_policy(
+    root: &Path,
+    record: &Record,
+    approve: impl FnOnce(&str) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let policy = record.policy_text()?;
+    let dir = root.join(".caution");
+    fs::create_dir_all(&dir).with_context(Ctx::new("create project .caution directory"))?;
+    if !dir
+        .symlink_metadata()
+        .with_context(Ctx::new("inspect project .caution directory"))?
+        .is_dir()
+    {
+        return Err(Error::invalid(
+            "expected a real .caution directory, not a symbolic link",
+        ));
+    }
+    let path = root.join(PROJECT_POLICY);
+    let replace = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            approve(
+                "Overwrite .caution/keymaker-pcr-policy.json with the saved Keymaker policy? [y/N] ",
+            )?;
+            true
+        }
+        Ok(_) => {
+            return Err(Error::invalid(
+                "refusing to replace a link or non-regular file at .caution/keymaker-pcr-policy.json",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).with_context(Ctx::new("inspect project Keymaker policy")),
+    };
+    let mut staged = tempfile::NamedTempFile::new_in(&dir)
+        .with_context(Ctx::new("stage project Keymaker policy"))?;
+    writeln!(staged, "{policy}").with_context(Ctx::new("write project Keymaker policy"))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(Ctx::new("sync project Keymaker policy"))?;
+    if replace {
+        staged
+            .persist(&path)
+            .with_context(Ctx::new("replace project Keymaker policy"))?;
+    } else {
+        staged
+            .persist_noclobber(&path)
+            .with_context(Ctx::new("install project Keymaker policy"))?;
+    }
+    output::status(format_args!("Saved project policy: {PROJECT_POLICY}"));
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Reuse,
     Print,
+    SaveProject,
     Reproduce,
     Cancel,
 }
 
-fn action(input: &str, matching: bool) -> Option<Action> {
-    match input {
-        "" | "1" if matching => Some(Action::Reuse),
-        "2" => Some(Action::Print),
-        "3" => Some(Action::Reproduce),
-        "" | "4" => Some(Action::Cancel),
-        _ => None,
+fn actions(service: Service, matching: bool) -> Vec<Action> {
+    let mut choices = Vec::new();
+    if matching {
+        choices.push(Action::Reuse);
     }
+    choices.push(Action::Print);
+    if matching && service == Service::Keymaker {
+        choices.push(Action::SaveProject);
+    }
+    choices.extend([Action::Reproduce, Action::Cancel]);
+    choices
 }
 
-fn choose_action(matching: bool) -> Result<Action, Error> {
-    if matching {
-        output::status("1. Use existing verified trust (no new verification)");
-    } else {
+fn choose_action(service: Service, matching: bool) -> Result<Action, Error> {
+    if !matching {
         output::warning(
             "The hosted endpoint has changed. Saved trust cannot be reused for the new endpoint.",
         );
     }
-    output::status("2. Print saved policy\n3. Reproduce and update saved trust\n4. Cancel");
-    loop {
-        let prompt = if matching {
-            "Choose [1]: "
-        } else {
-            "Choose [4]: "
+    let choices = actions(service, matching);
+    for (index, action) in choices.iter().enumerate() {
+        let label = match action {
+            Action::Reuse => "Use existing verified trust (no new verification)",
+            Action::Print => "Print saved policy",
+            Action::SaveProject => "Save policy to .caution/keymaker-pcr-policy.json",
+            Action::Reproduce => "Reproduce and update saved trust",
+            Action::Cancel => "Cancel",
         };
-        let input = crate::prompt::text_or_default(prompt, String::new())
-            .with_context(Ctx::new("choose a saved trust action"))?;
-        if let Some(action) = action(&input, matching) {
-            return Ok(action);
+        output::status(format_args!("{}. {label}", index + 1));
+        if *action == Action::SaveProject {
+            output::status(
+                "   This project copy takes precedence over saved Platform trust and will not update automatically.\n   --keymaker-pcr-policy and KEYMAKER_PCR_POLICY_PATH still take precedence over the project copy.",
+            );
+        }
+    }
+    let default = if matching { 1 } else { choices.len() };
+    loop {
+        let input =
+            crate::prompt::text_or_default(&format!("Choose [{default}]: "), default.to_string())
+                .with_context(Ctx::new("choose a saved trust action"))?;
+        if let Ok(number) = input.parse::<usize>()
+            && let Some(index) = number.checked_sub(1)
+            && let Some(action) = choices.get(index)
+        {
+            return Ok(*action);
         }
         output::warning("Enter one of the numbers shown above.");
     }
@@ -449,7 +521,7 @@ pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) ->
             terminal_label(&previous.verified_at)
         ));
         if !no_cache {
-            match choose_action(previous.endpoint == endpoint)? {
+            match choose_action(service, previous.endpoint == endpoint)? {
                 Action::Reuse => {
                     output::status("Keeping saved trust. No new verification was performed.");
                     return Ok(());
@@ -457,6 +529,9 @@ pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) ->
                 Action::Print => {
                     return output::data_ln(previous.policy_text()?)
                         .with_context(Ctx::new("print saved policy"));
+                }
+                Action::SaveProject => {
+                    return save_project_policy(Path::new("."), previous, confirm);
                 }
                 Action::Cancel => {
                     return Err(Error::invalid(
