@@ -3962,7 +3962,13 @@ pub async fn run() -> Result<(), RunError> {
 }
 
 /// Run the binary with the parsed verbosity setting available for error reporting.
-pub async fn run_and_report() -> std::process::ExitCode {
+pub fn run_and_report() -> std::pin::Pin<Box<dyn Future<Output = std::process::ExitCode>>> {
+    // Keep the full command tree out of the binary's Tokio main future layout.
+    // Inlining that layout can exceed rustc's default query depth on macOS.
+    Box::pin(report_cli_result())
+}
+
+async fn report_cli_result() -> std::process::ExitCode {
     let cli = Cli::parse();
     let verbose = cli.verbose;
     match run_cli(cli).await {
