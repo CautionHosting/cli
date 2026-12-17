@@ -13,12 +13,14 @@ use keymaker_models::generate_quorum::{
 use locksmith::bundle::RecoverySource;
 use sequoia_openpgp::{Cert, parse::Parse};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::SystemTime};
+use std::{io::ErrorKind, path::PathBuf, time::SystemTime};
+
+const DEFAULT_BUNDLE: &str = ".caution/quorum-bundle.json";
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
-    /// Saved proofed V1 or imported legacy quorum bundle to inspect.
-    #[arg(long, default_value = ".caution/quorum-bundle.json")]
+    /// Saved quorum bundle to inspect. Relative paths resolve from the current directory.
+    #[arg(long, default_value = DEFAULT_BUNDLE)]
     bundle: PathBuf,
     /// Trusted Keymaker policy (otherwise environment, project policy, or saved Platform trust).
     #[arg(long, conflicts_with = "unverified")]
@@ -231,8 +233,21 @@ fn summary(
 }
 
 pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), InitError> {
-    let text =
-        std::fs::read_to_string(&options.bundle).with_context(Ctx::new("read quorum bundle"))?;
+    let text = match std::fs::read_to_string(&options.bundle) {
+        Ok(text) => text,
+        Err(error) => {
+            let path = std::path::absolute(&options.bundle).unwrap_or(options.bundle);
+            let path = terminal_label(&path.display().to_string());
+            let message = if error.kind() == ErrorKind::NotFound {
+                format!(
+                    "quorum bundle not found at '{path}'. Run from the project directory containing {DEFAULT_BUNDLE}, or specify a saved bundle: caution secret inspect --bundle /path/to/quorum-bundle.json"
+                )
+            } else {
+                format!("could not read quorum bundle at '{path}'")
+            };
+            return Err(error).with_context(Ctx::new(&message));
+        }
+    };
     if locksmith::legacy::is_imported_json(&text).with_context(Ctx::new("invalid bundle format"))? {
         let bundle = locksmith::legacy::ImportedV0::from_json(&text)
             .with_context(Ctx::new("invalid imported legacy bundle"))?;
