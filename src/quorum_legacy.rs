@@ -36,7 +36,12 @@ fn read_bundle(path: &Path, retry_hint: &str) -> Result<String, InitError> {
 }
 
 pub(crate) fn read_saved_bundle(path: &Path, command: &str) -> Result<String, InitError> {
-    read_bundle(path, &format!("Run from the project directory containing {DEFAULT_BUNDLE}, or specify a saved bundle: caution secret {command} --bundle /path/to/quorum-bundle.json"))
+    read_bundle(
+        path,
+        &format!(
+            "Run from the project directory containing {DEFAULT_BUNDLE}, or specify a saved bundle: caution secret {command} --bundle /path/to/quorum-bundle.json"
+        ),
+    )
 }
 
 pub(crate) fn verification_policy(
@@ -55,7 +60,9 @@ pub(crate) fn verification_policy(
 
 pub(crate) fn bundle_proof_error(path: &Path) -> String {
     let path = terminal_label(&path.display().to_string());
-    format!("unable to verify quorum bundle with Keymaker policy at '{path}'. Check that the bundle and its independently verified policy belong together")
+    format!(
+        "unable to verify quorum bundle with Keymaker policy at '{path}'. Check that the bundle and its independently verified policy belong together"
+    )
 }
 
 #[derive(clap::Args, Debug)]
