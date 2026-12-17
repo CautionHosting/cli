@@ -1,2 +1,6 @@
 [registries.distrust]
 index = "https://git.distrust.co/public/_cargo-index.git"
+
+# Keyfork workspace dependencies refer to this registry even when patched from Git.
+[registries.caution]
+index = "sparse+https://git.caution.co/api/packages/public/cargo/"

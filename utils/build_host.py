@@ -18,30 +18,21 @@ def output(args):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def succeeds(args):
-    return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          check=False).returncode == 0
-
-
 def hints(system):
     if system == "Darwin":
-        return ("brew install llvm pkgconf nettle@3 gmp openssl@3\n"
-                "  or: sudo port install pkgconfig clang-17 nettle gmp openssl\n"
+        return ("brew install llvm pkgconf\n"
+                "  or: sudo port install pkgconfig clang-17\n"
                 "  Xcode Command Line Tools: xcode-select --install")
     if system == "Linux":
-        return ("Debian/Ubuntu: sudo apt install clang libclang-dev pkg-config nettle-dev "
-                "libgmp-dev libssl-dev libudev-dev libpcsclite-dev\n"
+        return ("Debian/Ubuntu: sudo apt install clang libclang-dev pkg-config "
+                "libssl-dev libudev-dev libpcsclite-dev\n"
                 "  Fedora: sudo dnf install clang clang-devel pkgconf-pkg-config "
-                "nettle-devel gmp-devel openssl-devel systemd-devel pcsc-lite-devel")
-    return "Install pkg-config, a C compiler/libclang, nettle, gmp and OpenSSL development packages."
+                "openssl-devel systemd-devel pcsc-lite-devel")
+    return "Install pkg-config, a C compiler/libclang, and OpenSSL 3.5+ development packages."
 
 
 def fail(message, system):
     raise RuntimeError(f"{message}\n  {hints(system)}")
-
-
-def prepend(env, name, paths):
-    env[name] = ":".join([*paths, *([env[name]] if env.get(name) else [])])
 
 
 def native_environment(system, env, cargo):
@@ -50,32 +41,19 @@ def native_environment(system, env, cargo):
         fail("Missing cargo. Install Rust using https://rustup.rs/", system)
     if not shutil.which("pkg-config"):
         fail("Missing pkg-config.", system)
-    required = ["nettle", "hogweed", "gmp", "openssl"]
     if system == "Darwin":
         if not shutil.which("xcrun"):
             fail("Missing Xcode Command Line Tools.", system)
-        nettle = None
-        if shutil.which("brew") and succeeds(["brew", "list", "--versions", "gmp", "openssl@3", "pkgconf"]):
-            nettle = next((name for name in ("nettle@3", "nettle")
-                           if succeeds(["brew", "list", "--versions", name])), None)
-            if nettle:
-                prefixes = [output(["brew", "--prefix", name])
-                            for name in ("gmp", nettle, "openssl@3")]
-                if not all(prefixes):
-                    fail("Homebrew could not locate native dependency prefixes.", system)
-                prepend(env, "PKG_CONFIG_PATH", [p + "/lib/pkgconfig" for p in prefixes])
-                if not env.get("OPENSSL_DIR"):
-                    env["OPENSSL_DIR"] = prefixes[-1]
-        if not nettle and shutil.which("port") and all("(active)" in output(["port", "installed", name])
-                                                      for name in ("nettle", "gmp", "openssl", "pkgconfig")):
-            prepend(env, "PKG_CONFIG_PATH", ["/opt/local/lib/pkgconfig"])
-            if not env.get("OPENSSL_DIR"):
-                env["OPENSSL_DIR"] = "/opt/local"
-    elif system == "Linux":
-        required += ["libudev", "libpcsclite"]
-    result = subprocess.run(["pkg-config", "--exists", *required], env=env, check=False)
-    if result.returncode:
-        fail("Missing required native development packages: " + " ".join(required), system)
+        # The macOS targets build a pinned, static OpenSSL via openssl-src.
+        env.pop("OPENSSL_NO_VENDOR", None)
+    else:
+        env["OPENSSL_NO_VENDOR"] = "1"
+        required = ["openssl"]
+        if system == "Linux":
+            required += ["libudev", "libpcsclite"]
+        result = subprocess.run(["pkg-config", "--exists", *required], env=env, check=False)
+        if result.returncode:
+            fail("Missing required native development packages: " + " ".join(required), system)
     compiler = shlex.split(env.get("CC", "cc"))
     if not compiler or not shutil.which(compiler[0]):
         if "CC" not in env and shutil.which("clang"):
@@ -101,10 +79,9 @@ def native_environment(system, env, cargo):
             matches = sorted(path for path in glob.glob(str(Path(directory) / pattern)) if Path(path).is_file())
             if matches:
                 env["LIBCLANG_PATH"] = str(Path(matches[0]).parent)
-                env["OPENSSL_NO_VENDOR"] = "1"
                 env["CARGO_NET_GIT_FETCH_WITH_CLI"] = "true"
                 return env
-    fail("Missing libclang. nettle-sys uses bindgen. Set LIBCLANG_PATH to the directory "
+    fail("Missing libclang. Set LIBCLANG_PATH to the directory "
          "containing libclang.so or libclang.dylib.", system)
 
 

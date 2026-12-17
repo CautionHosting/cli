@@ -1,6 +1,21 @@
 use std::process::Command;
 
 fn main() {
+    // Sequoia enables algorithm 35 based on the OpenSSL headers at build time.
+    let version =
+        std::env::var("DEP_OPENSSL_VERSION_NUMBER").expect("OpenSSL 3.5 or newer is required");
+    let version = u64::from_str_radix(&version, 16).expect("invalid OpenSSL version number");
+    assert!(
+        version >= 0x3050_0000,
+        "OpenSSL 3.5 or newer is required (found {version:#x})"
+    );
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        assert!(
+            std::env::var("DEP_OPENSSL_VENDORED").as_deref() == Ok("1"),
+            "macOS requires vendored OpenSSL. Unset OPENSSL_NO_VENDOR"
+        );
+    }
+
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let heuristics = caution_environment_heuristics::heuristics();
     let heuristics_file = std::fs::File::create(out_dir.join("heuristics.json"))

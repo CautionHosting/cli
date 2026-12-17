@@ -78,6 +78,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "annotate-snippets"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710e8eae58854cdc1790fcb56cca04d712a17be849eeb81da2a724bf4bae2bc4"
+dependencies = [
+ "anstyle",
+ "unicode-width",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -334,6 +344,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
 
 [[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
+
+[[package]]
 name = "base64"
 version = "0.21.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,16 +374,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b08e33815c87d8cadcddb1e74ac307368a3751fbe40c961538afa21a1899f21c"
 dependencies = [
  "base64 0.21.7",
- "pastey",
- "serde",
-]
-
-[[package]]
-name = "bincode"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
-dependencies = [
+ "pastey 0.1.1",
  "serde",
 ]
 
@@ -377,10 +384,13 @@ version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
 dependencies = [
+ "annotate-snippets",
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
  "itertools 0.13.0",
+ "log",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -590,7 +600,7 @@ version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7531a07caf83a3fa3b47a233b437ee7910cccfb688555d224338295a0a64fcc"
 dependencies = [
- "bzip2 0.6.1",
+ "bzip2",
  "flate2",
  "libc",
 ]
@@ -627,30 +637,11 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "bzip2"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49ecfb22d906f800d4fe833b6282cf4dc1c298f5057ca0b5445e5c209735ca47"
-dependencies = [
- "bzip2-sys",
-]
-
-[[package]]
-name = "bzip2"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
 dependencies = [
  "libbz2-rs-sys",
-]
-
-[[package]]
-name = "bzip2-sys"
-version = "0.1.13+1.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14"
-dependencies = [
- "cc",
- "pkg-config",
 ]
 
 [[package]]
@@ -874,6 +865,8 @@ dependencies = [
  "keyfork-shard",
  "keymaker-models",
  "locksmith",
+ "openssl-src",
+ "openssl-sys",
  "qrcode",
  "rand 0.8.7",
  "reqwest",
@@ -939,6 +932,12 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "convert_case"
@@ -1025,6 +1024,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1103,6 +1108,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "getrandom 0.4.3",
+ "hybrid-array",
+ "num-traits",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1125,6 +1146,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctor"
+version = "1.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
+dependencies = [
+ "link-section",
+ "linktime-proc-macro",
+]
+
+[[package]]
 name = "ctr"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1140,6 +1171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
+ "subtle",
 ]
 
 [[package]]
@@ -1190,13 +1222,13 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4c0cf476284b03eb6c10e78787b21c7abb7d7d43cb2f02532ba6b831ed892fa"
 dependencies = [
- "crypto-bigint",
- "elliptic-curve",
+ "crypto-bigint 0.5.5",
+ "elliptic-curve 0.13.8",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "serdect 0.3.0",
  "sha3 0.10.9",
- "signature",
+ "signature 2.2.0",
  "subtle",
  "zeroize",
 ]
@@ -1297,7 +1329,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a467a65c5e759bce6e65eaf91cc29f466cdc57cb65777bd646872a8a1fd4de"
 dependencies = [
- "const-oid",
+ "const-oid 0.9.6",
  "pem-rfc7468 0.6.0",
  "zeroize",
 ]
@@ -1308,8 +1340,18 @@ version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
- "const-oid",
+ "const-oid 0.9.6",
  "pem-rfc7468 0.7.0",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.3",
  "zeroize",
 ]
 
@@ -1430,7 +1472,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
- "const-oid",
+ "const-oid 0.9.6",
  "crypto-common 0.1.7",
  "subtle",
 ]
@@ -1518,7 +1560,7 @@ dependencies = [
  "pkcs8 0.10.2",
  "rfc6979",
  "sha2",
- "signature",
+ "signature 2.2.0",
  "zeroize",
 ]
 
@@ -1576,10 +1618,23 @@ checksum = "ee27f32b5c5292967d2d4a9d7f1e0b0aed2c15daded5a60300e4abb9d8020bca"
 dependencies = [
  "der 0.7.10",
  "digest 0.10.7",
- "elliptic-curve",
+ "elliptic-curve 0.13.8",
  "rfc6979",
- "signature",
+ "signature 2.2.0",
  "spki 0.7.3",
+]
+
+[[package]]
+name = "ecdsa"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
+dependencies = [
+ "der 0.8.3",
+ "elliptic-curve 0.14.3",
+ "signature 3.0.0",
+ "spki 0.8.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1589,7 +1644,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
  "pkcs8 0.10.2",
- "signature",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -1619,22 +1674,41 @@ version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
  "base64ct",
- "crypto-bigint",
+ "crypto-bigint 0.5.5",
  "digest 0.10.7",
- "ff",
+ "ff 0.13.1",
  "generic-array",
- "group",
+ "group 0.13.0",
  "hkdf",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
- "sec1",
+ "sec1 0.7.3",
  "serde_json",
  "serdect 0.2.0",
  "subtle",
  "tap",
+ "zeroize",
+]
+
+[[package]]
+name = "elliptic-curve"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
+dependencies = [
+ "base16ct 1.0.0",
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.2",
+ "ff 0.14.0",
+ "group 0.14.0",
+ "hybrid-array",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sec1 0.8.1",
+ "subtle",
  "zeroize",
 ]
 
@@ -1650,7 +1724,7 @@ dependencies = [
 [[package]]
 name = "enclave-builder"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/enclave-builder.git?rev=dfed19e4ee342ec0d5234669310ac1e89411e353#dfed19e4ee342ec0d5234669310ac1e89411e353"
+source = "git+https://git.caution.co/public/enclave-builder.git?rev=f903c8ad37b529c4d16ac16af01198ad14577e01#f903c8ad37b529c4d16ac16af01198ad14577e01"
 dependencies = [
  "base64 0.22.1",
  "bollard",
@@ -1658,7 +1732,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "keymaker-models",
  "reqwest",
+ "sequoia-openpgp",
  "serde",
  "serde_cbor",
  "serde_json",
@@ -1700,7 +1776,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1717,6 +1793,16 @@ checksum = "c0b50bfb653653f9ca9095b427bed08ab8d75a137839d9ad64eb11810d5b6393"
 dependencies = [
  "bitvec",
  "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
+name = "ff"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
+dependencies = [
+ "rand_core 0.10.1",
  "subtle",
 ]
 
@@ -1912,9 +1998,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1939,8 +2027,19 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
 dependencies = [
- "ff",
+ "ff 0.13.1",
  "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
+name = "group"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4"
+dependencies = [
+ "ff 0.14.0",
+ "rand_core 0.10.1",
  "subtle",
 ]
 
@@ -2131,6 +2230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "ctutils",
+ "subtle",
  "typenum",
  "zeroize",
 ]
@@ -2494,14 +2594,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "668b7183bd07af9a4885f5c35b0cc5c83c4607a913c16b7e17291832910d2dcc"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.0",
+ "jiff-static 0.2.35",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "windows-link",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
+ "js-sys",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2514,15 +2630,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a69dcb3a21cfb32ce1cd056169337ca284af0766dd766e7878819b251a49204"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core 1.1.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -2558,11 +2695,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
 dependencies = [
  "cfg-if",
- "ecdsa",
- "elliptic-curve",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
  "once_cell",
  "sha2",
- "signature",
+ "signature 2.2.0",
+]
+
+[[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
+ "primeorder 0.14.0",
+ "wnaf",
 ]
 
 [[package]]
@@ -2597,14 +2747,12 @@ dependencies = [
 [[package]]
 name = "keyfork-bug"
 version = "0.1.1"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "a069e7157c82103f9249fd589d3c2c9f66a1ac3c60ae2d8df5c6087320154fb7"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 
 [[package]]
 name = "keyfork-crossterm-ioctl-shim"
 version = "0.1.1"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "560c74f569d119d4f64a2095827b578b4c845a772002032634678cf65cc6ccc0"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "libc",
 ]
@@ -2612,24 +2760,27 @@ dependencies = [
 [[package]]
 name = "keyfork-derive-openpgp"
 version = "0.2.2"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "ea78178b88c184dc2f5859a3ccd655c1fb913bbdaabf98cd7b6ef9f938b67994"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "anyhow",
+ "dterror 0.3.0",
  "ed25519-dalek",
+ "hkdf",
  "keyfork-bug",
  "keyfork-derive-path-data",
  "keyfork-derive-util",
  "keyforkd-client",
+ "ossl",
  "sequoia-openpgp",
+ "sha2",
  "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]
 name = "keyfork-derive-path-data"
 version = "0.1.3"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "f3446ddf10e1ffc1394409c856e1c45da37fcdf8302e53ea51a0f7418bd14382"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "keyfork-derive-util",
  "once_cell",
@@ -2638,13 +2789,12 @@ dependencies = [
 [[package]]
 name = "keyfork-derive-util"
 version = "0.2.3"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "184db1c5b79765fcbbf9f3bd83d4cd2be4950196aa157c85ced9b34aeb54ec93"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "digest 0.10.7",
  "ed25519-dalek",
  "hmac",
- "k256",
+ "k256 0.14.0",
  "keyfork-bug",
  "keyfork-mnemonic",
  "ripemd",
@@ -2656,8 +2806,7 @@ dependencies = [
 [[package]]
 name = "keyfork-frame"
 version = "0.1.1"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "0c7a58581684371a83ff2cc6bff4f91603ffd49e2f3dbb68c2c757ef1a0ef444"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "sha2",
  "thiserror 1.0.69",
@@ -2667,8 +2816,7 @@ dependencies = [
 [[package]]
 name = "keyfork-mnemonic"
 version = "0.4.2"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "1a3a3f1afd3d8dd981e6a59fe7ace1dde48dd616282bf5bb0fab4272805e91dc"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "hmac",
  "keyfork-bug",
@@ -2677,10 +2825,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyfork-openpgp-card-sequoia"
+version = "0.2.2"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+dependencies = [
+ "anyhow",
+ "card-backend",
+ "chrono",
+ "log",
+ "openpgp-card 0.4.2",
+ "rsa 0.8.2",
+ "sequoia-openpgp",
+ "sha2",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "keyfork-openpgp-util"
+version = "0.1.0"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+dependencies = [
+ "anyhow",
+ "card-backend",
+ "card-backend-pcsc",
+ "keyfork-bug",
+ "keyfork-openpgp-card-sequoia",
+ "keyfork-prompt",
+ "openpgp-card 0.4.2",
+ "sequoia-openpgp",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "keyfork-prompt"
 version = "0.2.6"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "cbe4cc32673b9f830c21d282f1417982bcf31242a7846388483186134e2f20ea"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "crossterm",
  "keyfork-bug",
@@ -2692,36 +2871,31 @@ dependencies = [
 [[package]]
 name = "keyfork-shard"
 version = "0.4.2"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "07a79f5301a411cf52e3de3e1821189930e2d0a52634f3e058033d40b5de7a09"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
  "blahaj",
- "card-backend",
- "card-backend-pcsc",
  "hkdf",
  "keyfork-bug",
  "keyfork-derive-openpgp",
  "keyfork-mnemonic",
+ "keyfork-openpgp-util",
  "keyfork-prompt",
- "openpgp-card 0.4.2",
- "openpgp-card-sequoia",
  "sequoia-openpgp",
  "sha2",
  "smex 0.1.1",
  "thiserror 1.0.69",
  "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]
 name = "keyforkd"
 version = "0.1.6"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "cd157dad1135758997ba6712ec4b55d357d66f0d3ed0cbf219403c34a534d03f"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
- "bincode",
  "keyfork-bug",
  "keyfork-derive-path-data",
  "keyfork-derive-util",
@@ -2729,6 +2903,7 @@ dependencies = [
  "keyfork-mnemonic",
  "keyforkd-models",
  "serde",
+ "serde-wincode",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -2741,22 +2916,21 @@ dependencies = [
 [[package]]
 name = "keyforkd-client"
 version = "0.2.2"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "521002ad7c5c8ba010eb885357fa044e6c8092461ae9e5553bb574375480e67a"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
- "bincode",
  "ed25519-dalek",
  "keyfork-derive-util",
  "keyfork-frame",
  "keyforkd-models",
+ "serde",
+ "serde-wincode",
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "keyforkd-models"
 version = "0.2.0"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "8fdef2303ad5bff8ca05d0a42df89396905c940fd814f89385e99f8c764af8ac"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 dependencies = [
  "keyfork-derive-util",
  "serde",
@@ -2766,8 +2940,13 @@ dependencies = [
 [[package]]
 name = "keymaker-models"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/locksmith.git?rev=eb6423867bf8760efa5ec3fafb1d2bb4d71fa785#eb6423867bf8760efa5ec3fafb1d2bb4d71fa785"
+source = "git+https://git.caution.co/public/locksmith.git?rev=614d831b95062904ebe8443bab9281d572133153#614d831b95062904ebe8443bab9281d572133153"
 dependencies = [
+ "anyhow",
+ "hex",
+ "keyfork-derive-openpgp",
+ "keyfork-derive-path-data",
+ "sequoia-openpgp",
  "serde",
  "serde_cbor",
  "sha2",
@@ -2881,6 +3060,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-section"
+version = "0.19.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
+
+[[package]]
+name = "linktime-proc-macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2910,7 +3101,7 @@ dependencies = [
 [[package]]
 name = "locksmith"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/locksmith.git?rev=eb6423867bf8760efa5ec3fafb1d2bb4d71fa785#eb6423867bf8760efa5ec3fafb1d2bb4d71fa785"
+source = "git+https://git.caution.co/public/locksmith.git?rev=614d831b95062904ebe8443bab9281d572133153#614d831b95062904ebe8443bab9281d572133153"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2929,6 +3120,7 @@ dependencies = [
  "keyfork-derive-path-data",
  "keyfork-frame",
  "keyfork-mnemonic",
+ "keyfork-openpgp-card-sequoia",
  "keyfork-prompt",
  "keyfork-shard",
  "keyforkd",
@@ -2936,7 +3128,6 @@ dependencies = [
  "keymaker-models",
  "openpgp-card 0.6.1",
  "openpgp-card-rpgp",
- "openpgp-card-sequoia",
  "pgp",
  "rand 0.8.7",
  "rpassword",
@@ -3111,33 +3302,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nettle"
-version = "7.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2578a3627c28fefb60f1680e20e85f38bd8c8bf98c288b370489a573b0640907"
-dependencies = [
- "getrandom 0.3.4",
- "libc",
- "nettle-sys",
- "thiserror 2.0.20",
- "typenum",
-]
-
-[[package]]
-name = "nettle-sys"
-version = "2.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35502358aa77e598570bbf9a79ad19c4985a1bcd157b5d70197688dafca9b48"
-dependencies = [
- "bindgen",
- "cc",
- "libc",
- "pkg-config",
- "tempfile",
- "vcpkg",
-]
-
-[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3181,7 +3345,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3371,23 +3535,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openpgp-card-sequoia"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0835400374822b27054b7a6606770f4a48b9255ad800a098f1d242d8695b4f22"
-dependencies = [
- "anyhow",
- "card-backend",
- "chrono",
- "log",
- "openpgp-card 0.4.2",
- "rsa 0.8.2",
- "sequoia-openpgp",
- "sha2",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "openssl"
 version = "0.10.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3419,13 +3566,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "openssl-src"
+version = "300.5.5+3.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f1787d533e03597a7934fd0a765f0d28e94ecc5fb7789f8053b1e699a56f709"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "openssl-sys"
 version = "0.9.117"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
 dependencies = [
+ "bindgen",
  "cc",
  "libc",
+ "openssl-src",
  "pkg-config",
  "vcpkg",
 ]
@@ -3437,14 +3595,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "ossl"
+version = "1.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f65b494167306ab30c2e8e3b3913f8d14a496aa4199633316105bfc72e4023b3"
+dependencies = [
+ "bindgen",
+ "cfg-if",
+ "libc",
+ "openssl-sys",
+ "pkg-config",
+]
+
+[[package]]
 name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
 dependencies = [
- "ecdsa",
- "elliptic-curve",
- "primeorder",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "primeorder 0.13.6",
  "sha2",
 ]
 
@@ -3454,9 +3625,9 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe42f1670a52a47d448f14b6a5c61dd78fce51856e68edaa38f7ae3a46b8d6b6"
 dependencies = [
- "ecdsa",
- "elliptic-curve",
- "primeorder",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "primeorder 0.13.6",
  "sha2",
 ]
 
@@ -3466,10 +3637,10 @@ version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fc9e2161f1f215afdfce23677034ae137bbd45016a880c2eb3ba8eb95f085b2"
 dependencies = [
- "base16ct",
- "ecdsa",
- "elliptic-curve",
- "primeorder",
+ "base16ct 0.2.0",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "primeorder 0.13.6",
  "rand_core 0.6.4",
  "sha2",
 ]
@@ -3513,6 +3684,12 @@ name = "pastey"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
+
+[[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pbkdf2"
@@ -3588,19 +3765,19 @@ dependencies = [
  "aes-gcm",
  "aes-kw",
  "argon2",
- "base64 0.22.1",
+ "base64 0.21.7",
  "bitfields",
  "block-padding",
  "blowfish",
  "buffer-redux",
  "byteorder",
  "bytes",
- "bzip2 0.6.1",
+ "bzip2",
  "camellia",
  "cast5",
  "cfb-mode",
  "cipher",
- "const-oid",
+ "const-oid 0.9.6",
  "crc24",
  "curve25519-dalek 4.1.3",
  "cx448",
@@ -3610,15 +3787,15 @@ dependencies = [
  "digest 0.10.7",
  "dsa",
  "eax",
- "ecdsa",
+ "ecdsa 0.16.9",
  "ed25519-dalek",
- "elliptic-curve",
+ "elliptic-curve 0.13.8",
  "flate2",
  "generic-array",
  "hex",
  "hkdf",
  "idea",
- "k256",
+ "k256 0.13.4",
  "log",
  "md-5",
  "nom 8.0.0",
@@ -3638,7 +3815,7 @@ dependencies = [
  "sha1-checked",
  "sha2",
  "sha3 0.10.9",
- "signature",
+ "signature 2.2.0",
  "smallvec",
  "snafu",
  "twofish",
@@ -3711,6 +3888,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3780,12 +3967,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "primefield"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
+dependencies = [
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.2",
+ "ff 0.14.0",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "primeorder"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
 dependencies = [
- "elliptic-curve",
+ "elliptic-curve 0.13.8",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
+dependencies = [
+ "elliptic-curve 0.14.3",
+ "once_cell",
+ "primefield",
+ "serdect 0.4.3",
+ "wnaf",
 ]
 
 [[package]]
@@ -4124,7 +4348,7 @@ dependencies = [
  "pkcs1 0.4.1",
  "pkcs8 0.9.0",
  "rand_core 0.6.4",
- "signature",
+ "signature 2.2.0",
  "subtle",
  "zeroize",
 ]
@@ -4135,7 +4359,7 @@ version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
 dependencies = [
- "const-oid",
+ "const-oid 0.9.6",
  "digest 0.10.7",
  "num-bigint-dig",
  "num-integer",
@@ -4143,7 +4367,7 @@ dependencies = [
  "pkcs1 0.7.5",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
- "signature",
+ "signature 2.2.0",
  "spki 0.7.3",
  "subtle",
  "zeroize",
@@ -4199,7 +4423,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4301,11 +4525,25 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
  "der 0.7.10",
  "generic-array",
  "pkcs8 0.10.2",
  "serdect 0.2.0",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "sec1"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct 1.0.0",
+ "ctutils",
+ "der 0.8.3",
+ "hybrid-array",
  "subtle",
  "zeroize",
 ]
@@ -4350,30 +4588,32 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sequoia-openpgp"
-version = "1.22.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e858e4e9e48ff079cede92e1b45c942a5466ce9a4e3cc0c2a7e66586a718ef59"
+checksum = "6a34b9872c1b2fb964545df58e41927a705f7f7ed06db2a592d95502d58eb18d"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "argon2",
+ "base64 0.21.7",
  "buffered-reader",
- "bzip2 0.5.2",
- "chrono",
+ "bzip2",
+ "ctor",
  "dyn-clone",
  "flate2",
  "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "idna",
+ "jiff 1.1.1",
  "lalrpop",
  "lalrpop-util",
- "lazy_static",
  "libc",
  "memsec",
- "nettle",
- "once_cell",
+ "openssl-sys",
+ "ossl",
  "regex",
  "regex-syntax",
  "sha1collisiondetection",
- "thiserror 1.0.69",
+ "thiserror 2.0.20",
  "xxhash-rust",
 ]
 
@@ -4385,6 +4625,17 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde-wincode"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9aa9d3a86c66cf10ce79df36f555a5a4c8d72a82515d9ea8ca420e02c925c30f"
+dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+ "wincode",
 ]
 
 [[package]]
@@ -4496,7 +4747,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.0",
- "jiff",
+ "jiff 0.2.35",
  "schemars 0.9.0",
  "schemars 1.2.2",
  "serde_core",
@@ -4510,7 +4761,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a84f14a19e9a014bb9f4512488d9829a68e04ecabffb0f9904cd1ace94598177"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
  "serde",
 ]
 
@@ -4520,7 +4771,17 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f42f67da2385b51a5f9652db9c93d78aeaf7610bf5ec366080b6de810604af53"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
+ "serde",
+]
+
+[[package]]
+name = "serdect"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
+dependencies = [
+ "base16ct 1.0.0",
  "serde",
 ]
 
@@ -4662,6 +4923,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4688,8 +4958,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 [[package]]
 name = "smex"
 version = "0.1.1"
-source = "registry+https://git.distrust.co/public/_cargo-index.git"
-checksum = "cb9dc1da5e25d9d94682cddd4aad7642dd36943244b994c51e8ec1337af9f9e4"
+source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
 
 [[package]]
 name = "smex"
@@ -4752,6 +5021,16 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der 0.8.3",
 ]
 
 [[package]]
@@ -4897,7 +5176,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5609,6 +5888,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
+name = "wincode"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "063b5affe63fb4e584a33101d8808f01f2348b4f533db6223bf27263a0fdb9e9"
+dependencies = [
+ "pastey 0.2.3",
+ "proc-macro2",
+ "quote",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "windows-core"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5849,6 +6140,18 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wnaf"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+dependencies = [
+ "ff 0.14.0",
+ "group 0.14.0",
+ "hybrid-array",
+ "primefield",
+]
 
 [[package]]
 name = "writeable"
