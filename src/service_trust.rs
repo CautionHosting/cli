@@ -375,7 +375,7 @@ fn show_override(service: Service) -> Result<(), Error> {
         let path =
             std::path::absolute(path).with_context(Ctx::new("resolve policy override path"))?;
         output::warning(format_args!(
-            "Policy override: {} takes precedence over saved trust. Updating Platform trust does not update this file.",
+            "Policy override: {} takes precedence over the global policy. Updating the global policy does not update this file.",
             terminal_label(&path.display().to_string())
         ));
     }
@@ -459,7 +459,7 @@ fn actions(service: Service, matching: bool) -> Vec<Action> {
     choices
 }
 
-fn choose_action(service: Service, matching: bool) -> Result<Action, Error> {
+fn choose_action(service: Service, matching: bool, global_path: &str) -> Result<Action, Error> {
     if !matching {
         output::warning(
             "The hosted endpoint has changed. Saved trust cannot be reused for the new endpoint.",
@@ -476,9 +476,9 @@ fn choose_action(service: Service, matching: bool) -> Result<Action, Error> {
         };
         output::status(format_args!("{}. {label}", index + 1));
         if *action == Action::SaveProject {
-            output::status(
-                "   This project copy takes precedence over saved Platform trust and will not update automatically.\n   --keymaker-pcr-policy and KEYMAKER_PCR_POLICY_PATH still take precedence over the project copy.",
-            );
+            output::status(format_args!(
+                "   This project policy overrides your global Keymaker policy:\n   {global_path}\n\n   Changes to the global policy will not automatically update this copy.\n   --keymaker-pcr-policy and KEYMAKER_PCR_POLICY_PATH override both."
+            ));
         }
     }
     let default = if matching { 1 } else { choices.len() };
@@ -509,9 +509,9 @@ pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) ->
     ));
     let previous = read_record(client, service)?;
     let path = record_path(client, service)?;
+    let global_path = terminal_label(&path.display().to_string());
     output::status(format_args!(
-        "Trust file: {}\nScope: Projects using this Platform unless overridden",
-        terminal_label(&path.display().to_string())
+        "Global trust file: {global_path}\nScope: Projects using this Platform unless overridden"
     ));
     show_override(service)?;
     if let Some(previous) = &previous {
@@ -521,7 +521,7 @@ pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) ->
             terminal_label(&previous.verified_at)
         ));
         if !no_cache {
-            match choose_action(service, previous.endpoint == endpoint)? {
+            match choose_action(service, previous.endpoint == endpoint, &global_path)? {
                 Action::Reuse => {
                     output::status("Keeping saved trust. No new verification was performed.");
                     return Ok(());

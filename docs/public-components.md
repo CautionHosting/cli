@@ -34,8 +34,9 @@ can override saved trust. The print flags always inspect the Platform record.
 For a matching Keymaker endpoint, choose **Save policy to
 `.caution/keymaker-pcr-policy.json`** from the project root to pin a copy of
 just the saved policy. Replacing an existing file requires confirmation. The
-project copy takes precedence over saved Platform trust and **does not update
-automatically** when Platform trust changes. Choose Save again to refresh it.
+project copy overrides the global Keymaker policy in the displayed global trust
+file. It **does not update automatically** when the global policy changes.
+Choose Save again to refresh it.
 An explicit `--keymaker-pcr-policy` takes precedence over
 `KEYMAKER_PCR_POLICY_PATH`, which takes precedence over the project copy.
 This does not create a quorum bundle.
