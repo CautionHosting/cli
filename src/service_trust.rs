@@ -202,20 +202,26 @@ fn read_record(client: &ApiClient, service: Service) -> Result<Option<Record>, E
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(Ctx::new("read saved service trust")),
+        Err(e) => {
+            let label = terminal_label(&path.display().to_string());
+            return Err(e).with_context(Ctx::new(&format!(
+                "could not read saved service trust at '{label}'"
+            )));
+        }
     };
-    let record: Record =
-        serde_json::from_slice(&bytes).with_context(Ctx::new("invalid saved service trust"))?;
+    let label = terminal_label(&path.display().to_string());
+    let invalid = format!("invalid saved service trust at '{label}'");
+    let record: Record = serde_json::from_slice(&bytes).with_context(Ctx::new(&invalid))?;
     if record.version != 1
         || record.platform != platform_key(&client.base_url)?
         || record.service != service
         || service_url(&record.endpoint)? != record.endpoint
     {
-        return Err(Error::invalid(
-            "saved service trust identity does not match selected Platform and service",
-        ));
+        return Err(Error::invalid(format!(
+            "saved service trust at '{label}' does not match the selected Platform and service"
+        )));
     }
-    record.policy_text()?;
+    record.policy_text().with_context(Ctx::new(&invalid))?;
     Ok(Some(record))
 }
 fn save_record(path: &Path, record: &Record) -> Result<(), Error> {
@@ -479,7 +485,10 @@ fn path_present(path: &Path) -> Result<bool, Error> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(Ctx::new("inspect configured service policy path")),
+        Err(e) => Err(e).with_context(Ctx::new(&format!(
+            "could not inspect configured service policy at '{}'",
+            terminal_label(&path.display().to_string())
+        ))),
     }
 }
 fn local_keymaker(explicit: Option<&Path>) -> Result<Option<PathBuf>, Error> {
@@ -497,15 +506,28 @@ pub(crate) fn keymaker_policy(
     client: &ApiClient,
     explicit: Option<&Path>,
 ) -> Result<String, Error> {
+    keymaker_policy_with_path(client, explicit).map(|(text, _)| text)
+}
+
+pub(crate) fn keymaker_policy_with_path(
+    client: &ApiClient,
+    explicit: Option<&Path>,
+) -> Result<(String, PathBuf), Error> {
     if let Some(path) = local_keymaker(explicit)? {
-        let text =
-            fs::read_to_string(path).with_context(Ctx::new("read configured Keymaker policy"))?;
-        return quorum_init::normalize_policy(&text)
-            .with_context(Ctx::new("invalid configured Keymaker policy"));
+        let label = terminal_label(&path.display().to_string());
+        let text = fs::read_to_string(&path).with_context(Ctx::new(&format!(
+            "could not read Keymaker policy at '{label}'. Check that the file exists and is readable"
+        )))?;
+        let policy = quorum_init::normalize_policy(&text).with_context(Ctx::new(&format!(
+            "invalid Keymaker policy at '{label}'. Use the independently verified policy saved with the bundle"
+        )))?;
+        return Ok((policy, path));
     }
-    read_record(client, Service::Keymaker)?
+    let path = record_path(client, Service::Keymaker)?;
+    let policy = read_record(client, Service::Keymaker)?
         .ok_or_else(|| setup_required(Service::Keymaker))?
-        .policy_text()
+        .policy_text()?;
+    Ok((policy, path))
 }
 pub(crate) async fn ensure_keymaker(
     client: &ApiClient,

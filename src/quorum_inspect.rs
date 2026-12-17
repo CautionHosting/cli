@@ -4,6 +4,7 @@
 use crate::{
     ApiClient, output,
     quorum_init::{self, InitError, InitErrorCtx as Ctx},
+    quorum_legacy::{self, DEFAULT_BUNDLE},
     share_release::{self, HolderNames, terminal_label},
 };
 use dterror::ResultExt;
@@ -13,9 +14,7 @@ use keymaker_models::generate_quorum::{
 use locksmith::bundle::RecoverySource;
 use sequoia_openpgp::{Cert, parse::Parse};
 use sha2::{Digest, Sha256};
-use std::{io::ErrorKind, path::PathBuf, time::SystemTime};
-
-const DEFAULT_BUNDLE: &str = ".caution/quorum-bundle.json";
+use std::{path::PathBuf, time::SystemTime};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
@@ -40,18 +39,12 @@ fn load(
     if options.unverified {
         return Ok((response.data, None));
     }
-    let policy = if let Some(client) = client {
-        let text =
-            crate::service_trust::keymaker_policy(client, options.keymaker_pcr_policy.as_deref())
-                .with_context(Ctx::new("resolve saved Keymaker trust"))?;
-        quorum_init::parse_policy(&text)?
-    } else {
-        quorum_init::load_policy(&quorum_init::policy_path(
-            options.keymaker_pcr_policy.as_deref(),
-        ))?
-    };
-    locksmith::bundle::load_response_with_timestamp(response, &policy)
-        .with_context(Ctx::new("unable to verify proofed V1 quorum bundle"))
+    let (policy, path) =
+        quorum_legacy::verification_policy(client, options.keymaker_pcr_policy.as_deref())?;
+    match locksmith::bundle::load_response_with_timestamp(response, &policy) {
+        Ok(bundle) => Ok(bundle),
+        Err(error) => Err(error).with_context(Ctx::new(&quorum_legacy::bundle_proof_error(&path))),
+    }
 }
 
 fn summary(
@@ -233,21 +226,7 @@ fn summary(
 }
 
 pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), InitError> {
-    let text = match std::fs::read_to_string(&options.bundle) {
-        Ok(text) => text,
-        Err(error) => {
-            let path = std::path::absolute(&options.bundle).unwrap_or(options.bundle);
-            let path = terminal_label(&path.display().to_string());
-            let message = if error.kind() == ErrorKind::NotFound {
-                format!(
-                    "quorum bundle not found at '{path}'. Run from the project directory containing {DEFAULT_BUNDLE}, or specify a saved bundle: caution secret inspect --bundle /path/to/quorum-bundle.json"
-                )
-            } else {
-                format!("could not read quorum bundle at '{path}'")
-            };
-            return Err(error).with_context(Ctx::new(&message));
-        }
-    };
+    let text = quorum_legacy::read_saved_bundle(&options.bundle, "inspect")?;
     if locksmith::legacy::is_imported_json(&text).with_context(Ctx::new("invalid bundle format"))? {
         let bundle = locksmith::legacy::ImportedV0::from_json(&text)
             .with_context(Ctx::new("invalid imported legacy bundle"))?;
