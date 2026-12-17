@@ -61,7 +61,10 @@ async fn quorum_init_without_holders_prints_examples_before_network() {
     let bin = Path::new(env!("CARGO_BIN_EXE_caution"));
     let check_examples = |text: &str| {
         assert!(text.contains("--threshold 2 --holder"), "{text}");
-        assert!(text.contains("--threshold 2 --keyring holders.asc"), "{text}");
+        assert!(
+            text.contains("--threshold 2 --keyring holders.asc"),
+            "{text}"
+        );
     };
     for args in [&[][..], &["--threshold", "2"][..]] {
         let mut cmd = command(bin, dir.path(), &url);
@@ -83,7 +86,55 @@ async fn quorum_init_without_holders_prints_examples_before_network() {
         .await
         .unwrap();
     assert!(output.status.success());
-    check_examples(&String::from_utf8_lossy(&output.stdout));
+    let help = String::from_utf8_lossy(&output.stdout);
+    check_examples(&help);
+    for removed in ["--from-org-users", "--caution-backed", "--from-members"] {
+        assert!(!help.contains(removed), "{help}");
+    }
+}
+
+#[tokio::test]
+async fn quorum_init_removed_flags_suggest_holder_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bin = Path::new(env!("CARGO_BIN_EXE_caution"));
+    for args in [
+        &["--from-org-users", "alice"][..],
+        &["--caution-backed"][..],
+        &["--from-members", "alice"][..],
+    ] {
+        let mut cmd = command(bin, dir.path(), &url);
+        cmd.args(["quorum", "init"]).args(args);
+        let output = tokio::select! {
+            output = cmd.output() => output.unwrap(),
+            _ = listener.accept() => panic!("unexpected network call for {args:?}"),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(stderr.contains(args[0]), "{stderr}");
+        assert!(stderr.contains("--holder"), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn quorum_init_malformed_holder_prints_example_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bin = Path::new(env!("CARGO_BIN_EXE_caution"));
+    for holder in ["alice", "alice=pgp", "=webauthn"] {
+        let mut cmd = command(bin, dir.path(), &url);
+        cmd.args(["quorum", "init", "--holder", holder]);
+        let output = tokio::select! {
+            output = cmd.output() => output.unwrap(),
+            _ = listener.accept() => panic!("unexpected network call for {holder:?}"),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("--holder"), "{stderr}");
+        assert!(stderr.contains("alice=external-pgp"), "{stderr}");
+    }
 }
 
 #[tokio::test]
@@ -91,14 +142,14 @@ async fn hybrid_init_refuses_oversized_quorums_before_network() {
     let dir = holder_keyrings();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let users = (0..65)
-        .map(|i| format!("user{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let holders: Vec<_> = (0..65)
+        .flat_map(|i| ["--holder".to_owned(), format!("user{i}=external-pgp")])
+        .collect();
+    let holder_args: Vec<_> = holders.iter().map(String::as_str).collect();
     for direct in [false, true] {
         for args in [
             &["--max", "65", "missing.asc"][..],
-            &["--from-org-users", &users],
+            holder_args.as_slice(),
             &["65.asc"],
             &["--keyring", "64.asc", "--holder", "alice=external-pgp"],
         ] {
@@ -145,6 +196,12 @@ async fn hybrid_64_and_classical_65_reach_threshold_validation() {
         assert!(!output.status.success());
         assert!(
             stderr.contains(&format!("got threshold=66, max={count}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains("--threshold") && line.contains(count)),
             "{stderr}"
         );
     }

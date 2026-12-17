@@ -432,9 +432,13 @@ verified under Dashboard → Authentication → Verify for quorum approval. See 
 For example, select two registered organization holders and require both:
 
 ```sh
-env -u KEYMAKER_URL caution secret init \
+env -u KEYMAKER_URL caution quorum init \
   --holder alice=external-pgp --holder bob=webauthn --threshold 2
 ```
+
+Repeat `--holder USER=METHOD` once per organization holder. Run
+`caution quorum init --help` for examples using registered passkeys, a public
+OpenPGP keyring, or the hybrid profile.
 
 Review the selected holders and independently verify Keymaker trust when prompted,
 or supply `--keymaker-pcr-policy <verified-policy-path>`. Never copy trusted

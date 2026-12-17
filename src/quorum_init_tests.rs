@@ -211,7 +211,7 @@ fn fingerprint_selection_is_user_scoped_and_requires_one_active_match() {
 }
 
 #[test]
-fn automatic_and_uuid_selection_check_the_registered_primary() {
+fn single_key_and_uuid_selection_check_the_registered_primary() {
     let mut key = registered_key(sequoia_openpgp::Profile::RFC4880);
     key.fingerprint = "ab".repeat(20);
     let member = Member {
@@ -259,11 +259,14 @@ fn creation_summary_uses_names_custody_and_fingerprints() {
         participant_summary(&member, &participant),
         "alice · Passkey · Caution Enclave-held key"
     );
-    let explicit = pgp_selection_menu(&member, Some(false));
-    assert!(explicit.starts_with("Select PGP key for alice:"));
-    assert!(!explicit.contains("Passkey"));
-    let legacy = pgp_selection_menu(&member, None);
-    assert!(legacy.starts_with("Select approval method for alice:") && legacy.contains("Passkey"));
+    let menu = pgp_selection_menu(&member);
+    assert!(menu.starts_with("Select PGP key for alice:"));
+    assert!(menu.contains(&format!(
+        "1: PGP {} ({})",
+        member.pgp_keys[0].fingerprint, member.pgp_keys[0].id
+    )));
+    assert!(!menu.contains("Passkey"));
+    assert!(!menu.lines().any(|line| line.trim_start().starts_with("0:")));
 }
 
 #[test]
@@ -290,6 +293,19 @@ fn multiple_registered_keys_prompt_without_a_selector() {
     assert_eq!(prompts, 1);
     assert_eq!(selected[0].pgp_key_id, Some(member.pgp_keys[1].id));
     assert_eq!(certificates, vec![member.pgp_keys[1].public_key.clone()]);
+    for index in [0, 3, usize::MAX] {
+        assert!(
+            select_participants_with_choice(
+                &opts,
+                std::slice::from_ref(&member),
+                true,
+                false,
+                |_| Ok(index),
+            )
+            .is_err(),
+            "out-of-range selection {index} must not fall back to WebAuthn"
+        );
+    }
     for profile in [Profile::Classical, Profile::HybridRequired] {
         opts.profile = profile;
         let error = select_participants_with_choice(
@@ -302,11 +318,7 @@ fn multiple_registered_keys_prompt_without_a_selector() {
         .unwrap_err()
         .to_string();
         assert!(error.contains("--pgp-key USER=KEY"), "{error}");
-        assert_eq!(
-            error.contains("WebAuthn"),
-            profile == Profile::Classical,
-            "{error}"
-        );
+        assert!(!error.contains("WebAuthn"), "{error}");
     }
 }
 
@@ -322,9 +334,13 @@ fn options(users: Vec<Uuid>) -> Options {
         no_upload: false,
         name: None,
         labels: vec![],
-        holders: Vec::new(),
-        from_org_users: users.into_iter().map(UserSelector::Id).collect(),
-        caution_backed: false,
+        holders: users
+            .into_iter()
+            .map(|user| HolderSelection {
+                user: UserSelector::Id(user),
+                webauthn: false,
+            })
+            .collect(),
         pgp_keys: vec![],
         keymaker_url: None,
         keymaker_pcr_policy: None,
@@ -343,8 +359,19 @@ fn selection_requires_explicit_webauthn_and_pgp_ownership() {
         webauthn_uv_credentials: 1,
     };
     let mut opts = options(vec![user]);
-    assert!(select_participants(&opts, &[member.clone()], false, false).is_err());
-    opts.caution_backed = true;
+    for interactive in [false, true] {
+        assert!(
+            select_participants_with_choice(
+                &opts,
+                std::slice::from_ref(&member),
+                interactive,
+                false,
+                |_| panic!("a missing external PGP key must not prompt or fall back to WebAuthn"),
+            )
+            .is_err()
+        );
+    }
+    opts.holders[0].webauthn = true;
     let (holders, certs) = select_participants(&opts, &[member.clone()], false, false).unwrap();
     assert_eq!(holders.len(), 1);
     assert_eq!(holders[0].key_source, "caution_backed_pgp");
@@ -357,6 +384,8 @@ fn selection_requires_explicit_webauthn_and_pgp_ownership() {
         user: UserSelector::Id(user),
         key: PgpKeySelector::Id(key),
     });
+    assert!(select_participants(&opts, &[member.clone()], false, false).is_err());
+    opts.holders[0].webauthn = false;
     let (holders, certs) = select_participants(&opts, &[member.clone()], false, false).unwrap();
     assert_eq!(holders[0].key_source, "existing_pgp");
     assert_eq!(certs, vec![member.pgp_keys[0].public_key.clone()]);
@@ -375,13 +404,10 @@ fn selection_without_custody_fails_before_prompting() {
         webauthn_uv_credentials: 0,
     };
     for interactive in [false, true] {
-        let error = select_participants(
-            &options(vec![user]),
-            std::slice::from_ref(&member),
-            interactive,
-            false,
-        )
-        .unwrap_err();
+        let mut opts = options(vec![user]);
+        opts.holders[0].webauthn = true;
+        let error = select_participants(&opts, std::slice::from_ref(&member), interactive, false)
+            .unwrap_err();
         assert!(error.to_string().contains("no registered credentials"));
     }
 }
@@ -397,9 +423,12 @@ fn duplicate_users_and_overrides_are_rejected() {
         webauthn_uv_credentials: 1,
     };
     let mut opts = options(vec![user, user]);
-    opts.caution_backed = true;
+    for holder in &mut opts.holders {
+        holder.webauthn = true;
+    }
     assert!(select_participants(&opts, std::slice::from_ref(&member), false, false).is_err());
-    opts.from_org_users.pop();
+    opts.holders.pop();
+    opts.holders[0].webauthn = false;
     opts.pgp_keys = vec![
         PgpSelection {
             user: UserSelector::Id(user),
@@ -898,8 +927,10 @@ fn selector_parsing_and_uuid_precedence() {
     let parsed = TestCli::try_parse_from([
         "caution",
         "init",
-        "--from-org-users",
-        &format!("alice,{id}"),
+        "--holder",
+        "alice=external-pgp",
+        "--holder",
+        &format!("{id}=webauthn"),
         "--pgp-key",
         &format!("alice={key}"),
     ])
@@ -908,12 +939,19 @@ fn selector_parsing_and_uuid_precedence() {
         panic!("wrong command")
     };
     assert_eq!(
-        options.from_org_users,
-        vec![UserSelector::Username("alice".into()), UserSelector::Id(id)]
+        options
+            .holders
+            .iter()
+            .map(|holder| &holder.user)
+            .collect::<Vec<_>>(),
+        vec![
+            &UserSelector::Username("alice".into()),
+            &UserSelector::Id(id)
+        ]
     );
-    assert!(
-        TestCli::try_parse_from(["caution", "init", "--from-org-users", "alice,,bob"]).is_err()
-    );
+    assert!(!options.holders[0].webauthn);
+    assert!(options.holders[1].webauthn);
+    assert!(TestCli::try_parse_from(["caution", "init", "--holder", "alice"]).is_err());
 }
 
 #[test]
@@ -930,9 +968,12 @@ fn username_resolution_preserves_order_and_uuid_payloads() {
         .collect();
     let ids = options(vec![members[1].user_id, members[0].user_id]);
     let mut names = options(vec![]);
-    names.from_org_users = vec![
-        " BOB ".parse().unwrap(),
-        UserSelector::Id(members[0].user_id),
+    names.holders = vec![
+        " BOB =external-pgp".parse().unwrap(),
+        HolderSelection {
+            user: UserSelector::Id(members[0].user_id),
+            webauthn: false,
+        },
     ];
     names.pgp_keys = vec![PgpSelection {
         user: "bob".parse().unwrap(),
@@ -945,28 +986,29 @@ fn username_resolution_preserves_order_and_uuid_payloads() {
         serde_json::to_value(&expected.0).unwrap()
     );
     assert_eq!(actual.1, expected.1);
-    // Resolve cross-spelling overrides before the direct-mode WebAuthn guard.
-    names.caution_backed = true;
+    // Overrides can use a different spelling of the same selected user.
     names.pgp_keys.push(PgpSelection {
         user: "ALICE".parse().unwrap(),
         key: PgpKeySelector::Id(members[0].pgp_keys[0].id),
     });
     assert!(select_participants(&names, &members, true, true).is_ok());
     names.pgp_keys.pop();
+    names.holders[1].webauthn = true;
     assert!(
         select_participants(&names, &members, true, true)
             .unwrap_err()
             .to_string()
             .contains(DIRECT_WEBAUTHN_ERROR)
     );
-    names.from_org_users.push("alice".parse().unwrap());
+    names.holders[1].webauthn = false;
+    names.holders.push("alice=external-pgp".parse().unwrap());
     assert!(
         select_participants(&names, &members, false, false)
             .unwrap_err()
             .to_string()
             .contains("duplicate organization holder")
     );
-    names.from_org_users.pop();
+    names.holders.pop();
     names.pgp_keys.push(PgpSelection {
         user: UserSelector::Id(members[1].user_id),
         key: PgpKeySelector::Id(members[1].pgp_keys[0].id),
@@ -978,7 +1020,7 @@ fn username_resolution_preserves_order_and_uuid_payloads() {
             .contains("distinct selected users")
     );
     names.pgp_keys.pop();
-    names.from_org_users = vec!["alice".parse().unwrap()];
+    names.holders = vec!["alice=external-pgp".parse().unwrap()];
     assert!(
         select_participants(&names, &members, false, false)
             .unwrap_err()
@@ -1083,7 +1125,7 @@ fn per_holder_custody_is_explicit_and_mixed() {
 }
 
 #[test]
-fn holder_flags_parse_and_reject_mixed_selector_styles() {
+fn holder_flags_parse_and_reject_removed_selector_styles() {
     assert!(
         TestCli::try_parse_from([
             "caution",
@@ -1185,15 +1227,21 @@ fn passkey_eligibility_fails_closed_on_unknown_uv_and_oversized_snapshots() {
     let mut value = serde_json::json!({"user_id":Uuid::new_v4(), "username":"holder", "pgp_keys":[], "webauthn_credentials":1});
     let member: Member = serde_json::from_value(value.clone()).unwrap();
     assert!(member.custody_error().unwrap().contains("verify a passkey"));
+    let mut opts = options(vec![member.user_id]);
+    opts.holders[0].webauthn = true;
+    assert!(select_participants(&opts, &[member], false, false).is_err());
     value["webauthn_uv_credentials"] = serde_json::json!(1);
     for count in [0, 1, 64, 65] {
         value["webauthn_credentials"] = serde_json::json!(count);
         let member: Member = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(member.custody_error().is_none(), (1..=64).contains(&count));
+        let mut opts = options(vec![member.user_id]);
+        opts.holders[0].webauthn = true;
         assert_eq!(
-            pgp_selection_menu(&member, None).contains("0: Passkey · Caution Enclave-held key"),
+            select_participants(&opts, std::slice::from_ref(&member), false, false).is_ok(),
             (1..=64).contains(&count)
         );
+        assert!(!pgp_selection_menu(&member).contains("Passkey"));
     }
 }
 
@@ -1234,6 +1282,15 @@ fn prints_remaining_pq_shares() {
         remaining_pq_shares(3, 1).unwrap(),
         "An attacker who breaks every classical key still needs 2 of the post-quantum shares."
     );
+}
+
+#[test]
+fn hybrid_preflight_rejects_webauthn_before_discovery() {
+    let mut opts = options(vec![Uuid::new_v4()]);
+    opts.profile = Profile::HybridRequired;
+    opts.holders[0].webauthn = true;
+    let error = opts.prepare().unwrap_err().to_string();
+    assert!(error.contains("WebAuthn"), "{error}");
 }
 
 #[test]

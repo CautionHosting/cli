@@ -37,13 +37,33 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) const DIRECT_WEBAUTHN_ERROR: &str = "WebAuthn holders require Platform-mediated Keymaker creation because Platform resolves their credential bindings internally. Remove the Keymaker URL override or select only PGP holders.";
+pub(crate) const DIRECT_WEBAUTHN_ERROR: &str = "WebAuthn holders require hosted Keymaker. Remove --keymaker-url and unset KEYMAKER_URL, or specify only external-pgp holders.";
 
-const HOLDER_EXAMPLES: &str = "Examples (default profile):
+const HOLDER_EXAMPLES: &str = "Examples:
   2 of 3 organization holders with registered passkeys:
     caution quorum init --threshold 2 --holder alice=webauthn --holder bob=webauthn --holder carol=webauthn
   2 of 3 OpenPGP holders (holders.asc contains three eligible public certificates):
-    caution quorum init --threshold 2 --keyring holders.asc";
+    caution quorum init --threshold 2 --keyring holders.asc
+  2 of 3 hybrid holders (hybrid-holders.asc contains three eligible hybrid certificates):
+    caution quorum init --profile hybrid-required --threshold 2 --keyring hybrid-holders.asc";
+
+const HOLDER_SYNTAX: &str = "Repeat --holder USER=METHOD for each organization holder, for example --holder alice=external-pgp --holder bob=webauthn.";
+const PGP_KEY_EXAMPLE: &str = "Use --pgp-key USER=KEY with the holder's registration UUID or full fingerprint, for example --pgp-key alice=0123456789ABCDEF0123456789ABCDEF01234567.";
+
+/// Add an upgrade hint without accepting the removed flags or changing Clap's exit status.
+pub(crate) fn hint_removed_flags(error: &mut clap::Error) {
+    use clap::builder::StyledStr;
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    if error.kind() == ErrorKind::UnknownArgument
+        && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
+        && matches!(arg.as_str(), "--from-org-users" | "--from-members" | "--caution-backed")
+    {
+        let mut hint = StyledStr::new();
+        hint.push_str(HOLDER_SYNTAX);
+        error.insert(ContextKind::Suggested, ContextValue::StyledStrs(vec![hint]));
+    }
+}
 
 pub(crate) fn init_help() -> String {
     format!(
@@ -100,23 +120,21 @@ pub(crate) struct Options {
     /// Number of selected holders required to approve (defaults to 1).
     #[arg(long)]
     pub threshold: Option<u8>,
+    /// Total holder count. Omit to infer it from the selected holders.
     #[arg(long)]
     pub max: Option<u8>,
+    /// Save locally without uploading to Platform (direct Keymaker only).
     #[arg(long)]
     pub no_upload: bool,
+    /// Display name for the quorum bundle.
     #[arg(long)]
     pub name: Option<String>,
+    /// Bundle metadata, as KEY=VALUE. Repeat to set multiple labels.
     #[arg(long = "label", value_name = "KEY=VALUE")]
     pub labels: Vec<String>,
-    /// Explicit approval method for an organization holder: USER=external-pgp or USER=webauthn.
-    #[arg(long = "holder", value_name = "USER=METHOD", conflicts_with_all = ["from_org_users", "caution_backed"])]
+    /// Organization username or UUID and approval method (external-pgp or webauthn). Repeat per holder.
+    #[arg(long = "holder", value_name = "USER=METHOD")]
     pub holders: Vec<HolderSelection>,
-    /// Deprecated: organization holders, selected by UUID or username.
-    #[arg(long, value_delimiter = ',', value_name = "USER")]
-    pub from_org_users: Vec<UserSelector>,
-    /// Use WebAuthn for listed users without a --pgp-key override.
-    #[arg(long, requires = "from_org_users")]
-    pub caution_backed: bool,
     /// Select an active registered PGP key by registration UUID or full fingerprint.
     /// Fingerprints accept 40 or 64 hex characters, ignoring case and whitespace.
     #[arg(long = "pgp-key", value_name = "USER=KEY")]
@@ -159,9 +177,9 @@ impl Options {
         if let Some(max) = self.max {
             check_v2_holder_count(usize::from(max))?;
         }
-        if self.caution_backed || self.holders.iter().any(|holder| holder.webauthn) {
+        if self.holders.iter().any(|holder| holder.webauthn) {
             return Err(InitError::invalid(
-                "hybrid-required only supports external PGP holders, including declared classical cards. WebAuthn is unsupported",
+                "hybrid-required only supports external PGP holders, including declared classical cards. WebAuthn is unsupported. Use --holder alice=external-pgp with a suitable registered key or omit --profile hybrid-required to use passkeys.",
             ));
         }
         if self.classical_holders.iter().collect::<HashSet<_>>().len()
@@ -176,11 +194,7 @@ impl Options {
     }
 
     pub(crate) fn prepare(&mut self) -> Result<(), InitError> {
-        if self.keyring.is_none()
-            && self.keyring_file.is_none()
-            && self.holders.is_empty()
-            && self.from_org_users.is_empty()
-        {
+        if self.keyring.is_none() && self.keyring_file.is_none() && self.holders.is_empty() {
             return Err(InitError::invalid(format!(
                 "no quorum holders specified. Select organization users with --holder or provide a public OpenPGP keyring with --keyring. --threshold sets how many holders must approve, not who they are.\n\n{HOLDER_EXAMPLES}"
             )));
@@ -194,7 +208,7 @@ impl Options {
 
     fn local_certificates(&self) -> Result<Vec<String>, InitError> {
         // Each selector resolves to exactly one participant or fails discovery.
-        let selected = self.holders.len() + self.from_org_users.len();
+        let selected = self.holders.len();
         if self.profile == Profile::HybridRequired {
             check_v2_holder_count(selected)?;
         }
@@ -237,18 +251,16 @@ impl std::str::FromStr for HolderSelection {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let (user, custody) = text
             .split_once('=')
-            .ok_or_else(|| InitError::invalid("expected USER=external-pgp or USER=webauthn"))?;
+            .ok_or_else(|| InitError::invalid(HOLDER_SYNTAX))?;
         let webauthn = match custody {
             "external-pgp" => false,
             "webauthn" => true,
             _ => {
-                return Err(InitError::invalid(
-                    "approval method must be external-pgp or webauthn",
-                ));
+                return Err(InitError::invalid(HOLDER_SYNTAX));
             }
         };
         Ok(Self {
-            user: user.parse()?,
+            user: user.parse().with_context(Ctx::new(HOLDER_SYNTAX))?,
             webauthn,
         })
     }
@@ -282,12 +294,12 @@ impl UserSelector {
         });
         let label = match self {
             Self::Id(id) => id.to_string(),
-            Self::Username(name) => name.clone(),
+            Self::Username(name) => crate::share_release::terminal_label(name),
         };
         match (matches.next(), matches.next()) {
             (Some(member), None) => Ok(member),
             (None, _) => Err(InitError::invalid(format!(
-                "unknown active organization holder '{label}'"
+                "unknown active organization holder '{label}'. Check the username in your current organization or use that member's UUID. {HOLDER_SYNTAX}"
             ))),
             _ => Err(InitError::invalid(format!(
                 "ambiguous organization holder '{label}'; use a UUID"
@@ -324,9 +336,9 @@ impl PgpKeySelector {
         });
         match (matches.next(), matches.next()) {
             (Some(key), None) => Ok(key.id),
-            (None, _) => Err(InitError::invalid(
-                "PGP key does not belong to the selected user’s active registered keys",
-            )),
+            (None, _) => Err(InitError::invalid(format!(
+                "PGP key does not belong to the selected user's active registered keys. {PGP_KEY_EXAMPLE}"
+            ))),
             _ => Err(InitError::invalid(
                 "ambiguous registered PGP key; select a unique registration UUID",
             )),
@@ -337,17 +349,14 @@ impl PgpKeySelector {
 impl std::str::FromStr for PgpSelection {
     type Err = InitError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (user, key) = text.split_once('=').ok_or_else(|| {
-            InitError::invalid(
-                "--pgp-key requires USER=KEY (registration UUID or full PGP fingerprint)",
-            )
-        })?;
+        let (user, key) = text.split_once('=').ok_or_else(|| InitError::invalid(PGP_KEY_EXAMPLE))?;
         Ok(Self {
-            user: user.parse()?,
+            user: user.parse().with_context(Ctx::new(PGP_KEY_EXAMPLE))?,
             key: match Uuid::parse_str(key.trim()) {
                 Ok(id) => PgpKeySelector::Id(id),
-                Err(_) => PgpKeySelector::Fingerprint(normalized_fingerprint(key).ok_or_else(||
-                    InitError::invalid("PGP key must be a registration UUID or a full 40- or 64-character hexadecimal fingerprint"))?),
+                Err(_) => PgpKeySelector::Fingerprint(
+                    normalized_fingerprint(key).ok_or_else(|| InitError::invalid(PGP_KEY_EXAMPLE))?,
+                ),
             },
         })
     }
@@ -735,14 +744,9 @@ fn check_quorum_parameters(
     Ok(())
 }
 
-fn pgp_selection_menu(member: &Member, explicit: Option<bool>) -> String {
-    let choice = if explicit == Some(false) {
-        "PGP key"
-    } else {
-        "approval method"
-    };
+fn pgp_selection_menu(member: &Member) -> String {
     let mut menu = format!(
-        "Select {choice} for {}:",
+        "Select PGP key for {}:",
         crate::share_release::terminal_label(&member.username)
     );
     for (index, key) in member.pgp_keys.iter().enumerate() {
@@ -751,12 +755,6 @@ fn pgp_selection_menu(member: &Member, explicit: Option<bool>) -> String {
             index + 1,
             crate::share_release::terminal_label(&key.fingerprint),
             key.id
-        ));
-    }
-    if member.custody_error().is_none() && explicit.is_none() {
-        menu.push_str(&format!(
-            "\n  0: Passkey · Caution Enclave-held key ({} registered passkeys, one share)",
-            member.webauthn_credentials
         ));
     }
     menu
@@ -777,7 +775,7 @@ fn select_participants(
     direct: bool,
 ) -> Result<(Vec<Participant>, Vec<String>), InitError> {
     select_participants_with_choice(options, members, interactive, direct, |question| {
-        prompt::select(question).with_context(Ctx::new("unable to read approval method selection"))
+        prompt::select(question).with_context(Ctx::new("unable to read PGP key selection"))
     })
 }
 
@@ -788,108 +786,42 @@ fn select_participants_with_choice(
     direct: bool,
     mut choose: impl FnMut(&str) -> Result<usize, InitError>,
 ) -> Result<(Vec<Participant>, Vec<String>), InitError> {
-    let selectors: Vec<_> = if options.holders.is_empty() {
-        options.from_org_users.iter().collect()
-    } else {
-        options.holders.iter().map(|h| &h.user).collect()
-    };
-    let mut explicit: HashMap<_, _> = options
+    let selected = options
         .holders
         .iter()
-        .map(|h| Ok((h.user.resolve(members)?.user_id, h.webauthn)))
-        .collect::<Result<_, InitError>>()?;
-    let selected = selectors
-        .into_iter()
-        .map(|user| user.resolve(members))
+        .map(|holder| Ok((holder.user.resolve(members)?, holder.webauthn)))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut seen = HashSet::new();
-    for member in &selected {
-        if !seen.insert(member.user_id) {
-            return Err(InitError::invalid("duplicate organization holder"));
-        }
-    }
-    if options.profile == Profile::HybridRequired {
-        // Never offer a passkey in the legacy interactive holder menu for V2.
-        for member in &selected {
-            explicit.entry(member.user_id).or_insert(false);
+    let mut methods = HashMap::new();
+    for (member, webauthn) in &selected {
+        if methods.insert(member.user_id, *webauthn).is_some() {
+            return Err(InitError::invalid(
+                "duplicate organization holder; specify each person only once with --holder",
+            ));
         }
     }
     let mut overrides = HashMap::new();
     for selection in &options.pgp_keys {
         let member = selection.user.resolve(members)?;
         let user_id = member.user_id;
-        if !seen.contains(&user_id) || overrides.contains_key(&user_id) {
-            return Err(InitError::invalid(
-                "PGP overrides must name distinct selected users",
-            ));
+        if !methods.contains_key(&user_id) || overrides.contains_key(&user_id) {
+            return Err(InitError::invalid(format!(
+                "PGP overrides must name distinct selected users. {HOLDER_SYNTAX} {PGP_KEY_EXAMPLE}"
+            )));
         }
-        if explicit.get(&user_id) == Some(&true) {
+        if methods.get(&user_id) == Some(&true) {
             return Err(InitError::invalid(
-                "--pgp-key conflicts with explicit WebAuthn approval",
+                "--pgp-key conflicts with explicit WebAuthn approval. Remove --pgp-key or select --holder alice=external-pgp for that holder.",
             ));
         }
         overrides.insert(user_id, selection.key.resolve(member)?);
     }
-    if direct
-        && selected.iter().any(|member| {
-            explicit
-                .get(&member.user_id)
-                .copied()
-                .unwrap_or(options.caution_backed && !overrides.contains_key(&member.user_id))
-        })
-    {
+    if direct && selected.iter().any(|(_, webauthn)| *webauthn) {
         return Err(InitError::invalid(DIRECT_WEBAUTHN_ERROR));
     }
     let mut participants = Vec::new();
     let mut certs = Vec::new();
-    for member in selected {
+    for (member, webauthn) in selected {
         let user_id = &member.user_id;
-        let mut key_id = overrides.get(user_id).copied();
-        let mut webauthn = explicit
-            .get(user_id)
-            .copied()
-            .unwrap_or(options.caution_backed && key_id.is_none());
-        if explicit.get(user_id) == Some(&false) && member.pgp_keys.is_empty() {
-            return Err(InitError::invalid(
-                "external-pgp holder has no registered PGP key",
-            ));
-        }
-        if key_id.is_none() && !webauthn {
-            if member.pgp_keys.is_empty() && member.custody_error().is_some() {
-                return Err(InitError::invalid(member.custody_error().unwrap()));
-            }
-            if member.pgp_keys.len() == 1 {
-                key_id = Some(member.pgp_keys[0].id);
-            } else if interactive {
-                eprintln!(
-                    "{}",
-                    pgp_selection_menu(member, explicit.get(user_id).copied())
-                );
-                let index = choose("Selection: ")?;
-                if index == 0 && member.custody_error().is_none() && !explicit.contains_key(user_id)
-                {
-                    webauthn = true;
-                } else {
-                    key_id = Some(
-                        member
-                            .pgp_keys
-                            .get(index.wrapping_sub(1))
-                            .ok_or_else(|| InitError::invalid("invalid approval method selection"))?
-                            .id,
-                    );
-                }
-            } else {
-                let hint = match options.profile {
-                    Profile::HybridRequired => {
-                        "multiple keys: specify --pgp-key USER=KEY (registration UUID or full fingerprint)"
-                    }
-                    Profile::Classical => {
-                        "multiple keys or approval methods: specify --pgp-key USER=KEY (registration UUID or full fingerprint), or explicitly select WebAuthn approval"
-                    }
-                };
-                return Err(InitError::invalid(hint));
-            }
-        }
         if webauthn {
             if let Some(reason) = member.custody_error() {
                 return Err(InitError::invalid(reason));
@@ -901,7 +833,33 @@ fn select_participants_with_choice(
                 primary_fingerprint: None,
             });
         } else {
-            let mut registrations = member.pgp_keys.iter().filter(|key| Some(key.id) == key_id);
+            let key_id = match (overrides.get(user_id), member.pgp_keys.as_slice()) {
+                (Some(key_id), _) => *key_id,
+                (None, []) => {
+                    return Err(InitError::invalid(
+                        "external-pgp holder has no registered PGP key. Ask them to register one with `caution pgp-keys add public-key.asc` before retrying.",
+                    ));
+                }
+                (None, [key]) => key.id,
+                (None, keys) if interactive => {
+                    eprintln!("{}", pgp_selection_menu(member));
+                    let index = choose("Selection: ")?;
+                    let key = index
+                        .checked_sub(1)
+                        .and_then(|index| keys.get(index))
+                        .ok_or_else(|| InitError::invalid(format!(
+                            "Select a PGP key numbered 1 through {}, or retry with --pgp-key. {PGP_KEY_EXAMPLE}",
+                            keys.len()
+                        )))?;
+                    key.id
+                }
+                (None, _) => {
+                    return Err(InitError::invalid(format!(
+                        "holder has multiple registered PGP keys. {PGP_KEY_EXAMPLE}"
+                    )));
+                }
+            };
+            let mut registrations = member.pgp_keys.iter().filter(|key| key.id == key_id);
             let (Some(key), None) = (registrations.next(), registrations.next()) else {
                 return Err(InitError::invalid(
                     "expected one registered PGP key for the selected user",
@@ -919,7 +877,7 @@ fn select_participants_with_choice(
             participants.push(Participant {
                 user_id: *user_id,
                 key_source: "existing_pgp",
-                pgp_key_id: key_id,
+                pgp_key_id: Some(key_id),
                 primary_fingerprint: Some(fingerprint),
             });
         }
@@ -1041,38 +999,23 @@ async fn run_inner(
     environment: Option<&str>,
 ) -> Result<(), InitError> {
     options.prepare()?;
-    if !options.holders.is_empty() && (!options.from_org_users.is_empty() || options.caution_backed)
-    {
-        return Err(InitError::invalid(
-            "cannot combine old and new holder selectors",
-        ));
-    }
-    if !options.from_org_users.is_empty() {
-        output::warning(
-            "--from-org-users/--caution-backed are deprecated; use --holder USER=external-pgp or USER=webauthn",
-        );
-    }
     let endpoint = endpoint(options.keymaker_url.as_deref(), environment)?;
     if endpoint.is_none() && options.no_upload {
         return Err(InitError::invalid(
-            "--no-upload is only supported with a direct PGP-only Keymaker",
+            "--no-upload is only supported with a direct PGP-only Keymaker. Omit --no-upload for hosted creation, or provide --keymaker-url for your direct Keymaker.",
         ));
     }
-    let config = if endpoint.is_none()
-        || !options.from_org_users.is_empty()
-        || !options.holders.is_empty()
-        || !options.no_upload
-    {
+    let config = if endpoint.is_none() || !options.holders.is_empty() || !options.no_upload {
         Some(
             client
                 .ensure_authenticated()
                 .await
-                .with_context(Ctx::new("quorum initialization requires authentication"))?,
+                .with_context(Ctx::new("quorum initialization requires authentication; run `caution login` and retry"))?,
         )
     } else {
         None
     };
-    let members: Vec<Member> = if options.from_org_users.is_empty() && options.holders.is_empty() {
+    let members: Vec<Member> = if options.holders.is_empty() {
         Vec::new()
     } else {
         client
@@ -1096,9 +1039,26 @@ async fn run_inner(
         check_v2_holder_count(count)?;
     }
     let certificates: Vec<_> = local.iter().chain(&registered).cloned().collect();
-    let (threshold, max) =
-        crate::secrets::resolve_quorum_parameters(options.threshold, options.max, count)
-            .with_context(Ctx::new("invalid quorum threshold or holder count"))?;
+    let (threshold, max) = match crate::secrets::resolve_quorum_parameters(
+        options.threshold,
+        options.max,
+        count,
+    ) {
+        Ok(parameters) => parameters,
+        Err(error) => {
+            use crate::secrets::ResolveQuorumParametersError;
+            let hint = match error {
+                ResolveQuorumParametersError::InvalidThreshold { .. } => format!(
+                    "selected {count} holder(s). Set --threshold between 1 and {count}, or add more holders to keep your intended threshold"
+                ),
+                ResolveQuorumParametersError::MaxMismatch { .. } => format!(
+                    "selected {count} holder(s). Omit --max to use the selected count, or set --max {count}"
+                ),
+                _ => "invalid quorum holder count".to_string(),
+            };
+            return Err(error).with_context(Ctx::new(&hint));
+        }
+    };
     let (hybrid, holder_warnings) = match options.profile {
         Profile::Classical => (None, unique_certificates(&certificates)?),
         Profile::HybridRequired => {
