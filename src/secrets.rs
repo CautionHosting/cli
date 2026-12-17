@@ -362,7 +362,7 @@ pub enum EncryptEnvFileError {
     },
 
     #[error(
-        "No environment file found at {}\n\nCreate a file there containing the secrets you want to encrypt,\nor specify an existing file:\n\n  caution secret encrypt --env-file /path/to/.env [{location}]",
+        "No secrets file found at {}\n\nBy default, Caution looks for secrets in .env.\nYou can specify any file containing KEY=VALUE pairs:\n\n  caution secret encrypt --env-file /path/to/secrets [{location}]",
         crate::share_release::terminal_label(&.env_file.display().to_string())
     )]
     MissingEnvFile {
@@ -2895,7 +2895,7 @@ export MISSING_EQUALS\n",
         assert!(
             missing_env
                 .to_string()
-                .contains("caution secret encrypt --env-file /path/to/.env")
+                .contains("caution secret encrypt --env-file /path/to/secrets")
         );
         assert!(missing_env.to_string().contains(&env.display().to_string()));
 

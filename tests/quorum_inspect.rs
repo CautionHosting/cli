@@ -112,12 +112,14 @@ fn encrypt_names_missing_environment_file_and_keeps_debug_details_verbose_only()
         let path = dir.path().canonicalize().unwrap().join(file);
         assert!(
             stderr.contains(&format!(
-                "Error: No environment file found at {}",
+                "Error: No secrets file found at {}",
                 path.display()
             )),
             "{stderr}"
         );
-        assert!(stderr.contains("caution secret encrypt --env-file /path/to/.env"));
+        assert!(stderr.contains("By default, Caution looks for secrets in .env."));
+        assert!(stderr.contains("You can specify any file containing KEY=VALUE pairs:"));
+        assert!(stderr.contains("caution secret encrypt --env-file /path/to/secrets"));
         assert!(
             !stderr.contains("Caused by:") && !stderr.contains(".rs:"),
             "{stderr}"
@@ -129,5 +131,5 @@ fn encrypt_names_missing_environment_file_and_keeps_debug_details_verbose_only()
         "{verbose}"
     );
     assert!(verbose.contains("Failed to encrypt env file [src/secrets.rs:"));
-    assert!(verbose.contains("No environment file found at"));
+    assert!(verbose.contains("No secrets file found at"));
 }
