@@ -187,11 +187,14 @@ fn configured_url(raw: &str) -> Result<String, Error> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 fn record_path(client: &ApiClient, service: Service) -> Result<PathBuf, Error> {
-    let platform = platform_key(&client.base_url)?;
     let root = client
         .config_path
         .parent()
         .ok_or_else(|| Error::invalid("CLI configuration directory unavailable"))?;
+    record_path_at(root, &client.base_url, service)
+}
+fn record_path_at(root: &Path, url: &str, service: Service) -> Result<PathBuf, Error> {
+    let platform = platform_key(url)?;
     Ok(root
         .join("services")
         .join(hex::encode(Sha256::digest(platform.as_bytes())))
@@ -199,7 +202,10 @@ fn record_path(client: &ApiClient, service: Service) -> Result<PathBuf, Error> {
 }
 fn read_record(client: &ApiClient, service: Service) -> Result<Option<Record>, Error> {
     let path = record_path(client, service)?;
-    let bytes = match fs::read(&path) {
+    read_record_at(&path, &client.base_url, service)
+}
+fn read_record_at(path: &Path, url: &str, service: Service) -> Result<Option<Record>, Error> {
+    let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(Ctx::new("read saved service trust")),
@@ -207,7 +213,7 @@ fn read_record(client: &ApiClient, service: Service) -> Result<Option<Record>, E
     let record: Record =
         serde_json::from_slice(&bytes).with_context(Ctx::new("invalid saved service trust"))?;
     if record.version != 1
-        || record.platform != platform_key(&client.base_url)?
+        || record.platform != platform_key(url)?
         || record.service != service
         || service_url(&record.endpoint)? != record.endpoint
     {
@@ -332,6 +338,92 @@ fn confirm(message: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) enum SavedField {
+    Policy,
+    Path,
+}
+
+pub(crate) fn print_saved(url: &str, service: Service, field: SavedField) -> Result<(), Error> {
+    let root = dirs::config_dir()
+        .ok_or_else(|| Error::invalid("CLI configuration directory unavailable"))?
+        .join("caution-cli");
+    let path = record_path_at(&root, url, service)?;
+    let record = read_record_at(&path, url, service)?.ok_or_else(|| setup_required(service))?;
+    match field {
+        SavedField::Policy => output::data_ln(record.policy_text()?),
+        SavedField::Path => {
+            let path =
+                std::path::absolute(&path).with_context(Ctx::new("resolve saved trust path"))?;
+            output::data_ln(
+                path.to_str()
+                    .ok_or_else(|| Error::invalid("saved trust path is not UTF-8"))?,
+            )
+        }
+    }
+    .with_context(Ctx::new("print saved service trust"))
+}
+
+fn show_override(service: Service) -> Result<(), Error> {
+    let path = match service {
+        Service::Keymaker => local_keymaker(None)?,
+        Service::KeyService => {
+            let path = PathBuf::from(".caution/recryptor-pcr-policy.json");
+            path_present(&path)?.then_some(path)
+        }
+    };
+    if let Some(path) = path {
+        let path =
+            std::path::absolute(path).with_context(Ctx::new("resolve policy override path"))?;
+        output::warning(format_args!(
+            "Policy override: {} takes precedence over saved trust. This command will not change it.",
+            terminal_label(&path.display().to_string())
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Reuse,
+    Print,
+    Reproduce,
+    Cancel,
+}
+
+fn action(input: &str, matching: bool) -> Option<Action> {
+    match input {
+        "" | "1" if matching => Some(Action::Reuse),
+        "2" => Some(Action::Print),
+        "3" => Some(Action::Reproduce),
+        "" | "4" => Some(Action::Cancel),
+        _ => None,
+    }
+}
+
+fn choose_action(matching: bool) -> Result<Action, Error> {
+    if matching {
+        output::status("1. Use existing verified trust (no new verification)");
+    } else {
+        output::warning(
+            "The hosted endpoint has changed. Saved trust cannot be reused for the new endpoint.",
+        );
+    }
+    output::status("2. Print saved policy\n3. Reproduce and update saved trust\n4. Cancel");
+    loop {
+        let prompt = if matching {
+            "Choose [1]: "
+        } else {
+            "Choose [4]: "
+        };
+        let input = crate::prompt::text_or_default(prompt, String::new())
+            .with_context(Ctx::new("choose a saved trust action"))?;
+        if let Some(action) = action(&input, matching) {
+            return Ok(action);
+        }
+        output::warning("Enter one of the numbers shown above.");
+    }
+}
+
 pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) -> Result<(), Error> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err(setup_required(service));
@@ -344,12 +436,36 @@ pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) ->
         terminal_label(&endpoint)
     ));
     let previous = read_record(client, service)?;
+    let path = record_path(client, service)?;
+    output::status(format_args!(
+        "Trust file: {}\nScope: Projects using this Platform unless overridden",
+        terminal_label(&path.display().to_string())
+    ));
+    show_override(service)?;
     if let Some(previous) = &previous {
         output::status(format_args!(
-            "Previously trusted endpoint: {} (verified {})",
+            "Previously trusted endpoint: {}\nVerified: {}",
             terminal_label(&previous.endpoint),
             terminal_label(&previous.verified_at)
         ));
+        if !no_cache {
+            match choose_action(previous.endpoint == endpoint)? {
+                Action::Reuse => {
+                    output::status("Keeping saved trust. No new verification was performed.");
+                    return Ok(());
+                }
+                Action::Print => {
+                    return output::data_ln(previous.policy_text()?)
+                        .with_context(Ctx::new("print saved policy"));
+                }
+                Action::Cancel => {
+                    return Err(Error::invalid(
+                        "service verification cancelled; previous trust unchanged",
+                    ));
+                }
+                Action::Reproduce => {}
+            }
+        }
     }
     // Keep the substantial reproduction future out of each caller's stack layout.
     let image = Box::pin(verify::verify_service(client, &endpoint, no_cache))
@@ -398,9 +514,11 @@ pub(crate) async fn run(client: &ApiClient, service: Service, no_cache: bool) ->
             .as_secs();
         record.retain_keymaker_history(previous, cutoff)?;
     }
-    let path = record_path(client, service)?;
     save_record(&path, &record)?;
-    output::status(format_args!("Saved service trust: {}", path.display()));
+    output::status(format_args!(
+        "Saved service trust: {}",
+        terminal_label(&path.display().to_string())
+    ));
     Ok(())
 }
 

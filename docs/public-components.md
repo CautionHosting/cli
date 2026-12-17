@@ -11,6 +11,27 @@ caution verify --service keymaker
 caution verify --service key-service
 ```
 
+On subsequent runs, the CLI shows the trust file, verification time and endpoint.
+Press Enter to keep the saved trust if the discovered endpoint still matches.
+This does **not** verify the running service again. You can also print the saved
+policy, reproduce and verify the service again, or cancel. If the endpoint
+changed, reuse is unavailable and Enter cancels. `--no-cache` goes directly to
+fresh verification. Updating the trust file still requires confirmation.
+
+To inspect saved trust offline, without discovery, prompts or a build:
+
+```sh
+caution verify --service keymaker --print-policy
+caution verify --service keymaker --print-path
+```
+
+These commands print only the policy JSON or the absolute path of the saved
+trust record, respectively. Both work with `key-service` too. The record is
+shared by projects using the selected Platform. It is not itself a policy file.
+For Keymaker, `KEYMAKER_PCR_POLICY_PATH` or `.caution/keymaker-pcr-policy.json`
+can override saved trust. Interactive verification shows the override path but
+never replaces that file. The print flags always inspect the Platform record.
+
 Follow the prompts and use independently verified policies when supplied. Do not
 copy trusted measurements from the endpoint being verified. Service trust is
 separate from application trust. Use `caution verify` for the application, or

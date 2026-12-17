@@ -567,9 +567,15 @@ enum Commands {
         about = "Verify an application from local source, or discover and verify a hosted service."
     )]
     Verify {
-        /// Discover, reproduce and save trust for a hosted service on the selected Platform.
+        /// Review saved trust or independently verify a hosted service on the selected Platform.
         #[arg(long, value_enum, conflicts_with_all = ["attestation_url", "deployment", "from_local", "from_tarball", "app_source_url", "pcrs", "save_pcrs", "inspect_attestation"])]
         service: Option<service_trust::Service>,
+        /// Print only the saved Platform service policy as JSON, without contacting the service.
+        #[arg(long, requires = "service", conflicts_with_all = ["print_path", "no_cache"])]
+        print_policy: bool,
+        /// Print the absolute path of the saved Platform service trust file offline.
+        #[arg(long, requires = "service", conflicts_with = "no_cache")]
+        print_path: bool,
         #[arg(
             long,
             help = "Attestation endpoint URL (default: inferred from .caution/deployment)"
@@ -3963,6 +3969,24 @@ pub async fn run() -> Result<(), RunError> {
     validate_global_qr(&cli.command, cli.qr)?;
     validate_retirement_target(&cli.command)?;
 
+    // Inspect saved trust without discovery, update checks, or creating config directories.
+    if let Commands::Verify {
+        service: Some(service),
+        print_policy,
+        print_path,
+        ..
+    } = &cli.command
+        && (*print_policy || *print_path)
+    {
+        let field = if *print_policy {
+            service_trust::SavedField::Policy
+        } else {
+            service_trust::SavedField::Path
+        };
+        return service_trust::print_saved(&cli.url, *service, field)
+            .with_context(Ctx::command_dispatch());
+    }
+
     // Refuse before dependency checks or API client initialization can touch state.
     if let Commands::Teardown { options } = &cli.command {
         options.validate().with_context(Ctx::command_dispatch())?;
@@ -4146,6 +4170,8 @@ pub async fn run() -> Result<(), RunError> {
         }
         Commands::Verify {
             service,
+            print_policy: _,
+            print_path: _,
             attestation_url,
             deployment,
             from_local,

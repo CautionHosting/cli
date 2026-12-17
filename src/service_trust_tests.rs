@@ -436,3 +436,18 @@ async fn discovery_retries_pending_but_rejects_redirects_and_large_bodies() {
 
 #[path = "service_trust_rollover_tests.rs"]
 mod rollover;
+
+#[test]
+fn saved_trust_reuse_requires_a_matching_endpoint() {
+    for input in ["", "1"] {
+        assert_eq!(action(input, true), Some(Action::Reuse));
+    }
+    assert_eq!(action("", false), Some(Action::Cancel));
+    assert_eq!(action("1", false), None);
+    for matching in [true, false] {
+        assert_eq!(action("2", matching), Some(Action::Print));
+        assert_eq!(action("3", matching), Some(Action::Reproduce));
+        assert_eq!(action("4", matching), Some(Action::Cancel));
+        assert_eq!(action("invalid", matching), None);
+    }
+}
