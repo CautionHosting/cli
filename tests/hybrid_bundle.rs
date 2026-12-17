@@ -54,6 +54,39 @@ fn holder_keyrings() -> tempfile::TempDir {
 }
 
 #[tokio::test]
+async fn quorum_init_without_holders_prints_examples_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bin = Path::new(env!("CARGO_BIN_EXE_caution"));
+    let check_examples = |text: &str| {
+        assert!(text.contains("--threshold 2 --holder"), "{text}");
+        assert!(text.contains("--threshold 2 --keyring holders.asc"), "{text}");
+    };
+    for args in [&[][..], &["--threshold", "2"][..]] {
+        let mut cmd = command(bin, dir.path(), &url);
+        cmd.args(["quorum", "init"]).args(args);
+        let output = tokio::select! {
+            output = cmd.output() => output.unwrap(),
+            _ = listener.accept() => panic!("unexpected network call for {args:?}"),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("no quorum holders specified"), "{stderr}");
+        assert!(!stderr.contains("invalid quorum threshold"), "{stderr}");
+        check_examples(&stderr);
+    }
+
+    let output = command(bin, dir.path(), &url)
+        .args(["quorum", "init", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    check_examples(&String::from_utf8_lossy(&output.stdout));
+}
+
+#[tokio::test]
 async fn hybrid_init_refuses_oversized_quorums_before_network() {
     let dir = holder_keyrings();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

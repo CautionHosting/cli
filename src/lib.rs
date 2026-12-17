@@ -891,7 +891,7 @@ enum SecretCommands {
     #[command(
         visible_alias = "new",
         about = "Initialize a cryptographic quorum bundle",
-        after_help = "Always saves .caution/quorum-bundle.json and .caution/keymaker-pcr-policy.json in the current directory. Redirected stdout also receives the bundle JSON."
+        after_help = quorum_init::init_help()
     )]
     Init(quorum_init::Options),
     #[command(about = "Upload a saved proofed V1 or V2 bundle without generating a new quorum")]

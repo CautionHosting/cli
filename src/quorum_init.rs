@@ -39,6 +39,19 @@ use uuid::Uuid;
 
 pub(crate) const DIRECT_WEBAUTHN_ERROR: &str = "WebAuthn holders require Platform-mediated Keymaker creation because Platform resolves their credential bindings internally. Remove the Keymaker URL override or select only PGP holders.";
 
+const HOLDER_EXAMPLES: &str = "Examples (default profile):
+  2 of 3 organization holders with registered passkeys:
+    caution quorum init --threshold 2 --holder alice=webauthn --holder bob=webauthn --holder carol=webauthn
+  2 of 3 OpenPGP holders (holders.asc contains three eligible public certificates):
+    caution quorum init --threshold 2 --keyring holders.asc";
+
+pub(crate) fn init_help() -> String {
+    format!(
+        "{HOLDER_EXAMPLES}\n\nAlways saves .caution/quorum-bundle.json and \
+         .caution/keymaker-pcr-policy.json in the current directory. Redirected stdout also receives the bundle JSON."
+    )
+}
+
 #[derive(Debug, thiserror::Error, CtxError)]
 #[error("{message} [{location}]")]
 pub(crate) struct InitError {
@@ -84,6 +97,7 @@ pub(crate) struct Options {
     /// Declare a classical or card holder by primary fingerprint. Repeat per holder.
     #[arg(long = "classical-holder", value_name = "FINGERPRINT", value_parser = primary_fingerprint)]
     classical_holders: Vec<String>,
+    /// Number of selected holders required to approve (defaults to 1).
     #[arg(long)]
     pub threshold: Option<u8>,
     #[arg(long)]
@@ -162,6 +176,15 @@ impl Options {
     }
 
     pub(crate) fn prepare(&mut self) -> Result<(), InitError> {
+        if self.keyring.is_none()
+            && self.keyring_file.is_none()
+            && self.holders.is_empty()
+            && self.from_org_users.is_empty()
+        {
+            return Err(InitError::invalid(format!(
+                "no quorum holders specified. Select organization users with --holder or provide a public OpenPGP keyring with --keyring. --threshold sets how many holders must approve, not who they are.\n\n{HOLDER_EXAMPLES}"
+            )));
+        }
         self.validate_profile()?;
         if self.profile == Profile::HybridRequired && self.hybrid_local.is_none() {
             self.hybrid_local = Some(self.local_certificates()?);
