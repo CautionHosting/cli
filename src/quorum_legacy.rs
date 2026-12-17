@@ -41,23 +41,37 @@ pub(crate) fn load(
     policy_path: Option<&Path>,
     client: Option<&ApiClient>,
 ) -> Result<(LoadedBundle, Option<SystemTime>), InitError> {
+    let (loaded, at) = verify(text, allow_legacy, policy_path, client)?;
+    if loaded.bundle_id().is_some() {
+        let client = client.ok_or_else(|| InitError::invalid("missing Platform for bundle pin"))?;
+        crate::quorum_trust::pin_verified(&client.base_url, &loaded)?;
+    }
+    Ok((loaded, at))
+}
+
+// Proof verification alone is for explicit pin replacement. Normal readers use load.
+pub(crate) fn verify(
+    text: &str,
+    allow_legacy: bool,
+    policy_path: Option<&Path>,
+    client: Option<&ApiClient>,
+) -> Result<(LoadedBundle, Option<SystemTime>), InitError> {
     let legacy = legacy::is_imported_json(text).with_context(Ctx::new("invalid bundle format"))?;
-    let policy = if legacy {
-        None
+    if legacy {
+        return locksmith::bundle::load_recovery_json(text, None, allow_legacy)
+            .with_context(Ctx::new("unable to load quorum bundle"));
+    }
+    let response = serde_json::from_str(text).with_context(Ctx::new(
+        "expected proofed V1, V2 or ImportedV0; raw V0 requires secret import-legacy",
+    ))?;
+    let policy = if let Some(client) = client {
+        let text = crate::service_trust::keymaker_policy(client, policy_path)
+            .with_context(Ctx::new("resolve saved Keymaker trust"))?;
+        quorum_init::parse_policy(&text)?
     } else {
-        serde_json::from_str::<keymaker_models::generate_quorum::GenerateQuorumResponse>(text)
-            .with_context(Ctx::new(
-                "expected proofed V1 or ImportedV0; raw V0 requires secret import-legacy",
-            ))?;
-        Some(if let Some(client) = client {
-            let text = crate::service_trust::keymaker_policy(client, policy_path)
-                .with_context(Ctx::new("resolve saved Keymaker trust"))?;
-            quorum_init::parse_policy(&text)?
-        } else {
-            quorum_init::load_policy(&quorum_init::policy_path(policy_path))?
-        })
+        quorum_init::load_policy(&quorum_init::policy_path(policy_path))?
     };
-    locksmith::bundle::load_recovery_json(text, policy.as_ref(), allow_legacy)
+    locksmith::bundle::load_verified_response(response, &policy)
         .with_context(Ctx::new("unable to load quorum bundle"))
 }
 

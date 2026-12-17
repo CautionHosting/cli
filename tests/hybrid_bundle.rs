@@ -1,0 +1,646 @@
+// SPDX-FileCopyrightText: 2026 Caution SEZC
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+
+use axum::{Json, Router, routing::get};
+use serde_json::json;
+use std::{fs, path::Path, process::Stdio};
+use tokio::process::Command;
+
+const V2: &str = include_str!("fixtures/v2-bundle.json");
+
+fn project() -> tempfile::TempDir {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join(".caution");
+    fs::create_dir(&dir).unwrap();
+    fs::write(work.path().join(".env"), "TOKEN=test-value\n").unwrap();
+    fs::write(dir.join("quorum-bundle.json"), V2).unwrap();
+    let pcr = "ab".repeat(48);
+    fs::write(
+        dir.join("trusted_hashes.json"),
+        json!({"pcr0":pcr,"pcr1":pcr,"pcr2":pcr}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("keymaker-pcr-policy.json"),
+        json!({"sets":[{"pcrs":{"0":pcr,"1":pcr,"2":pcr}}]}).to_string(),
+    )
+    .unwrap();
+    work
+}
+
+fn command(bin: &Path, dir: &Path, url: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("CAUTION_BACKEND_URL", url)
+        .env("CAUTION_ACCESS_TOKEN", "mock-token")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn holder_keyrings() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(V2).unwrap();
+    let cert = fixture["data"]["keyring"][1]["Classical"]["cert"]
+        .as_str()
+        .unwrap();
+    // Count and threshold checks precede duplicate certificate validation.
+    for count in [64, 65] {
+        fs::write(dir.path().join(format!("{count}.asc")), cert.repeat(count)).unwrap();
+    }
+    dir
+}
+
+#[tokio::test]
+async fn hybrid_init_refuses_oversized_quorums_before_network() {
+    let dir = holder_keyrings();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let users = (0..65)
+        .map(|i| format!("user{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for direct in [false, true] {
+        for args in [
+            &["--max", "65", "missing.asc"][..],
+            &["--from-org-users", &users],
+            &["65.asc"],
+            &["--keyring", "64.asc", "--holder", "alice=external-pgp"],
+        ] {
+            let mut cmd = command(Path::new(env!("CARGO_BIN_EXE_caution")), dir.path(), &url);
+            cmd.args(["quorum", "init", "--profile", "hybrid-required"])
+                .args(args);
+            if direct {
+                cmd.args(["--keymaker-url", &url, "--no-upload"]);
+            }
+            let output = tokio::select! {
+                output = cmd.output() => output.unwrap(),
+                _ = listener.accept() => panic!("unexpected network call for {args:?}, direct={direct}"),
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(
+                stderr.contains("hybrid-required bundles support at most 64 holders (got 65)"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn hybrid_64_and_classical_65_reach_threshold_validation() {
+    let dir = holder_keyrings();
+    let url = "http://127.0.0.1:1";
+    for (profile, count) in [("hybrid-required", "64"), ("classical", "65")] {
+        let output = command(Path::new(env!("CARGO_BIN_EXE_caution")), dir.path(), url)
+            .env("CAUTION_NO_UPDATE_CHECK", "1")
+            .args([
+                "quorum",
+                "init",
+                &format!("{count}.asc"),
+                "--profile",
+                profile,
+            ])
+            .args(["--max", count, "--threshold", "66"])
+            .args(["--keymaker-url", url, "--no-upload"])
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!("got threshold=66, max={count}")),
+            "{stderr}"
+        );
+    }
+}
+
+// The pre-M2 binary calls the group "secret". Its send-shard path needs an
+// application lookup before it reads the bundle. No destination is contacted.
+#[tokio::test]
+#[ignore = "requires CAUTION_OLD_CLI_BIN pointing to the pre-M2 523ff12 caution binary"]
+async fn old_cli_rejects_v2_fixture() {
+    let old = std::env::var_os("CAUTION_OLD_CLI_BIN").expect("set CAUTION_OLD_CLI_BIN");
+    let old = fs::canonicalize(old).unwrap();
+    let work = project();
+    let app = Router::new().route("/api/resources/fixture",get(|| async {
+        Json(json!({"id":"fixture","state":"running","provider_resource_id":"test","public_ip":"127.0.0.1"}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for args in [
+        &["secret", "encrypt"][..],
+        &["secret", "inspect"],
+        &["secret", "inspect", "--unverified"],
+        &["secret", "upload"],
+        &["secret", "send-shard", "--app", "fixture"],
+        &[
+            "secret",
+            "import-legacy",
+            "--bundle",
+            ".caution/quorum-bundle.json",
+            "--output",
+            "import.json",
+        ],
+        &["quorum", "inspect"],
+    ] {
+        let result = command(&old, work.path(), &url)
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{args:?} unexpectedly succeeded");
+        let expected = match (args[0], args[1]) {
+            ("quorum", _) => "unrecognized subcommand",
+            (_, "import-legacy") => "expected original unversioned V0 bundle",
+            _ => "unknown variant `V2`",
+        };
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!work.path().join(".caution/secrets").exists());
+        assert!(!work.path().join("import.json").exists());
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("BEGIN PGP MESSAGE"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn unverified_v2_inspection_is_display_only() {
+    let work = project();
+    let mut envelope: serde_json::Value = serde_json::from_str(V2).unwrap();
+    envelope["necroproof"] = json!([]);
+    let path = work.path().join(".caution/quorum-bundle.json");
+    fs::write(&path, envelope.to_string()).unwrap();
+    let inspect = || {
+        let mut cmd = command(
+            Path::new(env!("CARGO_BIN_EXE_caution")),
+            work.path(),
+            "http://127.0.0.1:1",
+        );
+        cmd.args(["--verbose", "quorum", "inspect"]);
+        cmd
+    };
+    let display = inspect().arg("--unverified").output().await.unwrap();
+    let text = String::from_utf8_lossy(&display.stderr);
+    assert!(display.status.success(), "{text}");
+    assert!(text.contains("UNVERIFIED") && text.contains("hybrid-openpgp-v1"));
+    assert!(text.contains("Hybrid subkey") && text.contains("Classical subkey"));
+    assert!(text.contains("Bundle hash:") && !text.contains("Proof verified"));
+    assert!(!inspect().output().await.unwrap().status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), envelope.to_string());
+}
+
+#[cfg(feature = "e2e-testing-unsafe")]
+#[tokio::test]
+async fn verified_v2_recipient_reaches_secret_encrypt_and_inspect() {
+    use keymaker_models::generate_quorum::{GenerateQuorumBundle, GenerateQuorumResponse};
+    use sequoia_openpgp::{Packet, PacketPile, parse::Parse};
+    let work = project();
+    let response: GenerateQuorumResponse = serde_json::from_str(V2).unwrap();
+    let GenerateQuorumBundle::V2(bundle) = response.data else {
+        panic!("V2 fixture")
+    };
+    for args in [["secret", "encrypt"], ["quorum", "inspect"]] {
+        let result = command(
+            Path::new(env!("CARGO_BIN_EXE_caution")),
+            work.path(),
+            "http://127.0.0.1:1",
+        )
+        .env("CAUTION_UNSAFE_KEY_SERVICE_E2E", "1")
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{args:?}: {stderr}");
+        if args[1] == "inspect" {
+            assert!(
+                stderr.contains(&bundle.crypto_profile)
+                    && stderr.contains(&bundle.minimum_share_transport),
+                "{stderr}"
+            );
+            for key in bundle
+                .keyring
+                .iter()
+                .map(|h| h.encryption_key())
+                .chain([&bundle.application_key])
+            {
+                assert!(stderr.contains(&hex::encode(key.fingerprint())), "{stderr}");
+            }
+        }
+    }
+    let mut packets = PacketPile::from_file(work.path().join(".caution/secrets/TOKEN.asc"))
+        .unwrap()
+        .into_children();
+    assert!(
+        matches!(packets.next(), Some(Packet::PKESK(p)) if bundle.application_key.matches_pkesk(&p))
+    );
+    assert!(matches!(packets.next(), Some(Packet::SEIP(p)) if p.version()==1));
+    assert!(packets.next().is_none());
+}
+
+#[cfg(feature = "e2e-testing-unsafe")]
+mod pinning {
+    use super::*;
+    use axum::routing::post;
+    use keymaker_models::generate_quorum::{
+        GenerateQuorumBundle, GenerateQuorumResponse, deterministic_bundle_hash_v2,
+        deterministic_necroproof_nonce_v2,
+        v2::{ApplicationScope, Holder},
+    };
+    use sequoia_openpgp::{Cert, parse::Parse};
+    use sha2::{Digest, Sha256};
+    use std::{path::PathBuf, process::Output};
+    use tokio::io::AsyncWriteExt;
+
+    const URL: &str = "http://127.0.0.1:1";
+    const BUNDLE: &str = ".caution/quorum-bundle.json";
+    const INSPECT: &[&str] = &["quorum", "inspect"];
+    const REPLACE: &[&str] = &["quorum", "trust", "--replace", BUNDLE];
+
+    fn pins(dir: &Path, url: &str) -> PathBuf {
+        let config = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            "config"
+        };
+        dir.join(config)
+            .join("caution-cli/services")
+            .join(hex::encode(Sha256::digest(url.as_bytes())))
+            .join("bundles.json")
+    }
+
+    async fn run(
+        dir: &Path,
+        url: &str,
+        args: &[&str],
+        answer: Option<&str>,
+        success: bool,
+    ) -> Output {
+        let mut cmd = command(Path::new(env!("CARGO_BIN_EXE_caution")), dir, url);
+        cmd.env("CAUTION_UNSAFE_KEY_SERVICE_E2E", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if answer.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(input) = answer {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .await
+                .unwrap();
+        }
+        let result = child.wait_with_output().await.unwrap();
+        assert_eq!(
+            result.status.success(),
+            success,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    }
+
+    // Same ID and keys, different authenticated scope and synthetic proof.
+    fn replacement() -> GenerateQuorumResponse {
+        let mut response: GenerateQuorumResponse = serde_json::from_str(V2).unwrap();
+        let GenerateQuorumBundle::V2(bundle) = &mut response.data else {
+            unreachable!()
+        };
+        bundle.application_scope = ApplicationScope::Organization {
+            organization_id: [3; 16],
+        };
+        response.necroproof =
+            deterministic_necroproof_nonce_v2(&deterministic_bundle_hash_v2(bundle)).to_vec();
+        response
+    }
+
+    #[tokio::test]
+    async fn encrypt_warns_only_for_selected_values_with_outer_whitespace() {
+        let work = project();
+        let dir = work.path();
+        fs::write(
+            dir.join(".env"),
+            "LEADING=' private-one'\nTRAILING=\"private-two\t\"\nINSIDE='a b'\nSKIP=' c '\n",
+        )
+        .unwrap();
+        let output = run(
+            dir,
+            URL,
+            &["secret", "encrypt", "LEADING", "TRAILING", "INSIDE"],
+            None,
+            true,
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for key in ["LEADING", "TRAILING"] {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains(key) && line.contains("will be trimmed")),
+                "{stderr}"
+            );
+            assert!(dir.join(format!(".caution/secrets/{key}.asc")).is_file());
+        }
+        assert_eq!(stderr.matches("will be trimmed").count(), 2, "{stderr}");
+        assert!(!stderr.contains("private-"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
+    }
+
+    #[tokio::test]
+    async fn first_verify_pins() {
+        let work = project();
+        let dir = work.path();
+        let path = pins(dir, URL);
+        run(dir, URL, &["quorum", "inspect", "--unverified"], None, true).await;
+        assert!(!path.exists());
+        fs::write(dir.join(BUNDLE), include_str!("fixtures/imported-v0.json")).unwrap();
+        let legacy = run(dir, URL, INSPECT, None, true).await;
+        assert!(String::from_utf8_lossy(&legacy.stderr).contains("no Keymaker generation proof"));
+        assert!(!path.exists());
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/v1-contract.json")).unwrap();
+        let v1 = &fixture["quorum"];
+        let nonce = hex::decode(v1["proof_nonce_hex"].as_str().unwrap()).unwrap();
+        fs::write(
+            dir.join(BUNDLE),
+            json!({"data":v1["data"],"necroproof":nonce}).to_string(),
+        )
+        .unwrap();
+        run(dir, URL, INSPECT, None, true).await;
+        let v1_hash = v1["sha256"].as_str().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(v1_hash));
+        fs::write(dir.join(BUNDLE), V2).unwrap();
+        run(dir, URL, &["secret", "encrypt"], None, true).await;
+        let response: GenerateQuorumResponse = serde_json::from_str(V2).unwrap();
+        let GenerateQuorumBundle::V2(bundle) = response.data else {
+            unreachable!()
+        };
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(v1_hash));
+        assert!(saved.contains(&hex::encode(deterministic_bundle_hash_v2(&bundle))));
+        run(dir, &format!("{URL}/"), INSPECT, None, true).await;
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        assert!(!dir.join(".caution/bundles.json").exists());
+        fs::write(&path, "{").unwrap();
+        run(dir, URL, INSPECT, None, false).await;
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+
+    enum Download {
+        App,
+        AppOtherFirst,
+        AppOtherLast,
+        Deployment,
+    }
+
+    async fn check_download(data: &str, target: Download, expected_error: &str, valid: bool) {
+        let deployment = matches!(target, Download::Deployment);
+        let work = project();
+        let dir = work.path();
+        fs::remove_file(dir.join(BUNDLE)).unwrap();
+        let app_id = uuid::Uuid::new_v4();
+        let id = uuid::Uuid::new_v4().to_string();
+        let trust = dir.join(format!(".caution/deployments/{id}"));
+        fs::create_dir_all(&trust).unwrap();
+        fs::copy(
+            dir.join(".caution/trusted_hashes.json"),
+            trust.join("trusted_hashes.json"),
+        )
+        .unwrap();
+        let response: GenerateQuorumResponse = serde_json::from_str(V2).unwrap();
+        let GenerateQuorumBundle::V2(bundle) = response.data else {
+            unreachable!()
+        };
+        let hash = hex::encode(deterministic_bundle_hash_v2(&bundle));
+        // Serve the literal envelope. A Value round trip would erase duplicate fields.
+        let row = format!(r#"{{"bundle_hash":"{hash}","data":{data}}}"#);
+        let other = r#"{"bundle_hash":"other","data":{"unsupported":true}}"#;
+        let rows = match target {
+            Download::App => row,
+            Download::AppOtherFirst | Download::Deployment => format!("{other},{row}"),
+            Download::AppOtherLast => format!("{row},{other}"),
+        };
+        let view = json!({
+            "id": id, "app_id": app_id, "role": "candidate", "status": "running",
+            "commit_sha": "b6e8c92", "public_ip": "127.0.0.1", "bundle_hash": hash,
+            "tls_after_switch": false, "created_at": "2026-10-12T10:00:00Z",
+        });
+        let app = Router::new()
+            .route(&format!("/api/resources/{app_id}"), get(move || async move {
+                Json(json!({"id":app_id,"state":"running","provider_resource_id":"test","public_ip":"127.0.0.1"}))
+            }))
+            .route(&format!("/api/deployments/{id}"), get(move || async move { Json(view) }))
+            .route("/api/quorum-bundles", get(move || async move { format!("[{rows}]") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Stop positive controls at holder selection, before connecting to a destination.
+        let app_id = app_id.to_string();
+        let (flag, target) = if deployment {
+            ("-d", &id)
+        } else {
+            ("--app", &app_id)
+        };
+        let result = run(
+            dir,
+            &url,
+            &["quorum", "send-shard", flag, target, "--holder", "unknown"],
+            None,
+            false,
+        )
+        .await;
+        server.abort();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !stderr.contains("Checking destination attestation"),
+            "{stderr}"
+        );
+        assert_eq!(pins(dir, &url).exists(), valid, "{stderr}");
+        assert!(stderr.contains(expected_error), "{stderr}");
+        let download = dir.join(".caution/secrets/bundle.json");
+        if valid && !deployment {
+            assert_eq!(fs::read_to_string(download).unwrap(), data.trim());
+        } else {
+            assert!(!download.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn app_download_requires_a_choice_before_pinning_or_saving() {
+        for target in [Download::AppOtherLast, Download::AppOtherFirst] {
+            check_download(V2, target, "specify -d or --bundle", false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn download_rejects_duplicate_field_before_pinning() {
+        let duplicate = V2.replacen(r#""threshold": 2"#, r#""threshold": 1, "threshold": 2"#, 1);
+        assert_ne!(duplicate, V2);
+        check_download(
+            &duplicate,
+            Download::App,
+            "Failed to parse bundle JSON",
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn deployment_download_rejects_duplicate_field_before_pinning() {
+        let duplicate = V2.replacen(r#""threshold": 2"#, r#""threshold": 1, "threshold": 2"#, 1);
+        assert_ne!(duplicate, V2);
+        check_download(
+            &duplicate,
+            Download::Deployment,
+            "cannot select the bundle",
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn deployment_download_rejects_wrong_content_before_pinning() {
+        let changed = serde_json::to_string(&replacement()).unwrap();
+        check_download(
+            &changed,
+            Download::Deployment,
+            "cannot select the bundle",
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn download_pins_only_the_matching_envelope() {
+        for target in [Download::Deployment, Download::App] {
+            check_download(V2, target, "Unable to select share holder", true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn replaced_bundle_refused_everywhere() {
+        let work = project();
+        let dir = work.path();
+        let changed = replacement();
+        let GenerateQuorumBundle::V2(bundle) = &changed.data else {
+            unreachable!()
+        };
+        let [
+            Holder::Hybrid { cert: hybrid, .. },
+            Holder::Classical {
+                cert: classical, ..
+            },
+        ] = bundle.keyring.as_slice()
+        else {
+            unreachable!()
+        };
+        let fingerprint = Cert::from_bytes(classical).unwrap().fingerprint().to_hex();
+        fs::write(dir.join("holders.asc"), format!("{hybrid}\n{classical}")).unwrap();
+        let stored = json!({"data":changed,"id":"stored"});
+        let download = stored.clone();
+        let app = Router::new()
+            .route("/api/resources/fixture",get(||async{
+                Json(json!({"id":"fixture","state":"running","provider_resource_id":"test","public_ip":"127.0.0.1"}))
+            }))
+            .route("/api/access-tokens/me",get(||async{
+                Json(json!({"organization_id":uuid::Uuid::from_bytes([3;16])}))
+            }))
+            .route("/api/quorum-bundles/from-org-users",post(move ||async move {Json(stored)}))
+            .route("/api/quorum-bundles",get(move ||async move {Json(vec![download])}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        run(dir, &url, INSPECT, None, true).await;
+        fs::write(dir.join(BUNDLE), serde_json::to_vec(&changed).unwrap()).unwrap();
+        for args in [
+            &["secret", "encrypt"][..],
+            INSPECT,
+            &["quorum", "inspect", "--unverified"],
+            &["secret", "upload"],
+            &["secret", "send-shard", "--app", "fixture"],
+            &[
+                "quorum",
+                "init",
+                "--profile",
+                "hybrid-required",
+                "--keyring",
+                "holders.asc",
+                "--threshold",
+                "2",
+                "--classical-holder",
+                &fingerprint,
+            ],
+        ] {
+            if args[1] == "init" {
+                fs::write(dir.join(BUNDLE), V2).unwrap();
+            }
+            let result = run(dir, &url, args, None, false).await;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("quorum trust --replace"),
+                "{args:?}: {stderr}"
+            );
+            assert!(!dir.join(".caution/secrets").exists());
+        }
+        assert_eq!(fs::read_to_string(dir.join(BUNDLE)).unwrap(), V2);
+        fs::remove_file(dir.join(BUNDLE)).unwrap();
+        let result = run(
+            dir,
+            &url,
+            &["secret", "send-shard", "--app", "fixture"],
+            None,
+            false,
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&result.stderr).contains("quorum trust --replace"));
+        assert!(!dir.join(".caution/secrets/bundle.json").exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_replace_updates_pin() {
+        let work = project();
+        let dir = work.path();
+        let path = pins(dir, URL);
+        run(dir, URL, REPLACE, Some("y\n"), false).await;
+        assert!(!path.exists());
+        run(dir, URL, INSPECT, None, true).await;
+        let old = fs::read(&path).unwrap();
+        let mut bad = replacement();
+        bad.necroproof[0] ^= 1;
+        fs::write(dir.join(BUNDLE), serde_json::to_vec(&bad).unwrap()).unwrap();
+        run(dir, URL, REPLACE, Some("y\n"), false).await;
+        assert_eq!(fs::read(&path).unwrap(), old);
+        fs::write(
+            dir.join(BUNDLE),
+            serde_json::to_vec(&replacement()).unwrap(),
+        )
+        .unwrap();
+        run(dir, URL, REPLACE, Some("n\n"), false).await;
+        run(dir, URL, REPLACE, None, false).await;
+        assert_eq!(fs::read(&path).unwrap(), old);
+        run(dir, URL, REPLACE, Some("y\n"), true).await;
+        run(dir, URL, INSPECT, None, true).await;
+        assert_ne!(fs::read(&path).unwrap(), old);
+        assert!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(
+                    |file| file.file_name().to_string_lossy().starts_with("previous-")
+                        && fs::read(file.path()).unwrap() == old
+                )
+        );
+        fs::write(dir.join(BUNDLE), V2).unwrap();
+        run(dir, URL, INSPECT, None, false).await;
+        run(dir, "http://127.0.0.1:2", INSPECT, None, true).await;
+    }
+}

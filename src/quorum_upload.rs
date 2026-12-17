@@ -8,6 +8,7 @@ use crate::{
 };
 use dterror::ResultExt;
 use keymaker_models::generate_quorum::GenerateQuorumResponse;
+use locksmith::bundle::RecoverySource;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
@@ -16,7 +17,7 @@ const UPLOAD_FAILURE: &str = "upload outcome unknown; local bundle is unchanged;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
-    /// Saved proofed V1 bundle; the file is never rewritten.
+    /// Saved proofed V1 or V2 bundle; the file is never rewritten.
     #[arg(long, default_value = ".caution/quorum-bundle.json")]
     bundle: PathBuf,
     /// Trusted Keymaker policy (otherwise environment, project policy, or saved Platform trust).
@@ -25,25 +26,28 @@ pub(crate) struct Options {
 }
 
 fn upload_body(client: &ApiClient, options: &Options) -> Result<Value, InitError> {
-    let text =
-        fs::read_to_string(&options.bundle).with_context(Ctx::new("read saved V1 bundle"))?;
+    let text = fs::read_to_string(&options.bundle).with_context(Ctx::new("read saved bundle"))?;
     let response: GenerateQuorumResponse = serde_json::from_str(&text).with_context(Ctx::new(
-        "expected proofed V1 bundle; use import-legacy --upload for raw V0",
+        "expected proofed V1 or V2 bundle; use import-legacy --upload for raw V0",
     ))?;
-    quorum_legacy::load(
+    let (loaded, _) = quorum_legacy::load(
         &text,
         false,
         options.keymaker_pcr_policy.as_deref(),
         Some(client),
     )?;
-    let bundle = response.data.clone().to_latest();
+    let bundle = loaded.recovery();
     eprintln!(
         "Verified bundle {} · {} of {} holders",
-        uuid::Uuid::from_bytes(bundle.bundle_id),
+        uuid::Uuid::from_bytes(
+            loaded
+                .bundle_id()
+                .ok_or_else(|| InitError::invalid("expected a proofed bundle"))?
+        ),
         bundle.threshold,
         bundle.max,
     );
-    let mut labels = bundle.label;
+    let mut labels = bundle.label.clone();
     let name = labels.remove("name");
     Ok(serde_json::json!({"data": response, "name": name, "labels": labels}))
 }
@@ -200,10 +204,10 @@ mod tests {
         let missing_proof =
             serde_json::json!({"data":fixture["quorum"]["data"],"necroproof":[]}).to_string();
         for (text, expected) in [
-            ("{}", "expected proofed V1 bundle"),
+            ("{}", "expected proofed V1 or V2 bundle"),
             (
                 include_str!("../tests/fixtures/imported-v0.json"),
-                "expected proofed V1 bundle",
+                "expected proofed V1 or V2 bundle",
             ),
             (missing_proof.as_str(), "unable to load quorum bundle"),
         ] {

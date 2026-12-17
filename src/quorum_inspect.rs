@@ -8,16 +8,18 @@ use crate::{
 };
 use dterror::ResultExt;
 use keymaker_models::generate_quorum::{
-    GenerateQuorumBundle, GenerateQuorumResponse, deterministic_bundle_hash, v1::Key,
+    GenerateQuorumBundle, GenerateQuorumResponse,
+    v1::{self, Key},
+    v2::{self, Holder, KeyIdentity},
 };
-use locksmith::bundle::RecoverySource;
+use locksmith::bundle::{LoadedBundle, RecoverySource};
 use sequoia_openpgp::{Cert, parse::Parse};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::SystemTime};
+use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
-    /// Saved proofed V1 or imported legacy quorum bundle to inspect.
+    /// Saved proofed V1, V2 or imported legacy quorum bundle to inspect.
     #[arg(long, default_value = ".caution/quorum-bundle.json")]
     bundle: PathBuf,
     /// Trusted Keymaker policy (otherwise environment, project policy, or saved Platform trust).
@@ -28,32 +30,128 @@ pub(crate) struct Options {
     unverified: bool,
 }
 
+// A display model has no recovery or encryption API. Even verbose inspection
+// of an unverified envelope must never construct a loaded V2 bundle.
+struct Inspection {
+    id: [u8; 16],
+    hash: String,
+    label: BTreeMap<String, String>,
+    threshold: u8,
+    max: u8,
+    keyring: Vec<Key>,
+    public_key: String,
+    v2: Option<HybridDetails>,
+}
+
+struct HybridDetails {
+    crypto_profile: String,
+    derivation_profile: String,
+    minimum_share_transport: String,
+    application_key: KeyIdentity,
+    subkeys: Vec<(&'static str, KeyIdentity)>,
+}
+
+impl Inspection {
+    fn v1(data: v1::GenerateQuorumResponse, hash: String) -> Self {
+        Self {
+            id: data.bundle_id,
+            hash,
+            label: data.label.into_iter().collect(),
+            threshold: data.threshold,
+            max: data.max,
+            keyring: data.keyring,
+            public_key: data.public_key,
+            v2: None,
+        }
+    }
+
+    fn v2(data: &v2::GenerateQuorumResponse, hash: String) -> Self {
+        let (keyring, subkeys) = data
+            .keyring
+            .iter()
+            .map(|holder| {
+                let kind = match holder {
+                    Holder::Hybrid { .. } => "Hybrid",
+                    Holder::Classical { .. } => "Classical",
+                };
+                let key = Key::OpenPGP {
+                    cert: holder.cert().to_owned(),
+                };
+                (key, (kind, holder.encryption_key().clone()))
+            })
+            .unzip();
+        Self {
+            id: data.bundle_id,
+            hash,
+            label: data.label.clone(),
+            threshold: data.threshold,
+            max: data.max,
+            keyring,
+            public_key: data.public_key.clone(),
+            v2: Some(HybridDetails {
+                crypto_profile: data.crypto_profile.clone(),
+                derivation_profile: data.derivation_profile.clone(),
+                minimum_share_transport: data.minimum_share_transport.clone(),
+                application_key: data.application_key.clone(),
+                subkeys,
+            }),
+        }
+    }
+
+    fn unverified(data: GenerateQuorumBundle) -> Result<Self, InitError> {
+        let hash = crate::secrets::unverified_content_hash(&data)
+            .ok_or_else(|| InitError::invalid("unable to hash unverified quorum bundle"))?;
+        Ok(match data {
+            GenerateQuorumBundle::V1(v) => Self::v1(v, hash),
+            GenerateQuorumBundle::V2(v) => Self::v2(&v, hash),
+        })
+    }
+}
+
 fn load(
     text: &str,
     options: &Options,
     client: Option<&ApiClient>,
-) -> Result<(GenerateQuorumBundle, Option<SystemTime>), InitError> {
-    let response: GenerateQuorumResponse = serde_json::from_str(text)
-        .with_context(Ctx::new("invalid proofed V1 quorum bundle JSON"))?;
+) -> Result<(Inspection, Option<SystemTime>), InitError> {
     if options.unverified {
-        return Ok((response.data, None));
+        let response: GenerateQuorumResponse = serde_json::from_str(text)
+            .with_context(Ctx::new("invalid proofed V1 or V2 quorum bundle JSON"))?;
+        let display = Inspection::unverified(response.data)?;
+        if let Some(client) = client {
+            crate::quorum_trust::check_unverified(&client.base_url, display.id, &display.hash)?;
+        }
+        return Ok((display, None));
     }
-    let policy = if let Some(client) = client {
-        let text =
-            crate::service_trust::keymaker_policy(client, options.keymaker_pcr_policy.as_deref())
-                .with_context(Ctx::new("resolve saved Keymaker trust"))?;
-        quorum_init::parse_policy(&text)?
-    } else {
-        quorum_init::load_policy(&quorum_init::policy_path(
-            options.keymaker_pcr_policy.as_deref(),
-        ))?
+    let (loaded, at) =
+        crate::quorum_legacy::load(text, false, options.keymaker_pcr_policy.as_deref(), client)?;
+    let hash = loaded
+        .content_hash()
+        .with_context(Ctx::new("hash verified bundle"))?;
+    let data = match loaded {
+        LoadedBundle::V1(v1) => Inspection::v1(v1, hash),
+        LoadedBundle::V2(v2) => Inspection::v2(v2.data(), hash),
+        LoadedBundle::ImportedV0(_) => return Err(InitError::invalid("expected a proofed bundle")),
     };
-    locksmith::bundle::load_response_with_timestamp(response, &policy)
-        .with_context(Ctx::new("unable to verify proofed V1 quorum bundle"))
+    Ok((data, at))
+}
+
+fn selected_key(key: &KeyIdentity, verbose: bool) -> String {
+    let mut text = format!(
+        "{} (algorithm {})",
+        hex::encode(key.fingerprint()),
+        key.algorithm()
+    );
+    if verbose {
+        text.push_str(&format!(
+            " · packet SHA-256 {}",
+            hex::encode(key.packet_sha256())
+        ));
+    }
+    text
 }
 
 fn summary(
-    bundle: &GenerateQuorumBundle,
+    data: &Inspection,
     generation_time: Option<SystemTime>,
     names: &HolderNames,
     options: &Options,
@@ -61,7 +159,6 @@ fn summary(
     platform: Option<&str>,
     platform_name: Option<&str>,
 ) -> Result<String, InitError> {
-    let GenerateQuorumBundle::V1(data) = bundle;
     if data.threshold == 0
         || data.threshold > data.max
         || usize::from(data.max) != data.keyring.len()
@@ -70,7 +167,7 @@ fn summary(
             "invalid bundle threshold or holder count",
         ));
     }
-    let id = uuid::Uuid::from_bytes(data.bundle_id).to_string();
+    let id = uuid::Uuid::from_bytes(data.id).to_string();
     let platform_name = platform_name
         .filter(|_| !options.unverified)
         .filter(|name| !name.trim().is_empty());
@@ -89,6 +186,24 @@ fn summary(
     let mut lines = vec![format!("{title}\n{status}\n")];
     if platform_name.is_some() {
         lines.push("Bundle name from Platform (descriptive metadata).".into());
+    }
+    if let Some(v2) = &data.v2 {
+        lines.push(format!(
+            "Profile      V2 · {} · {}",
+            v2.crypto_profile, v2.derivation_profile
+        ));
+        lines.push(format!(
+            "Application  {}",
+            selected_key(&v2.application_key, verbose)
+        ));
+        lines.push(format!(
+            "Minimum share transport: {}",
+            v2.minimum_share_transport
+        ));
+        lines.push("Recovery requires a V2-capable runtime and X-Wing. Legacy receivers cannot accept these shares.".into());
+    } else {
+        lines.push("Profile      V1 · classical storage · no fixed subkey selection".into());
+        lines.push("Minimum share transport: none specified. Legacy recovery is allowed. X-Wing protects shares in transit only.".into());
     }
     let pgp = data
         .keyring
@@ -120,12 +235,7 @@ fn summary(
             ));
         }
     }
-    let mut labels: Vec<_> = data
-        .label
-        .iter()
-        .filter(|(key, _)| key.as_str() != "name")
-        .collect();
-    labels.sort_by_key(|(key, _)| *key);
+    let labels = data.label.iter().filter(|(key, _)| key.as_str() != "name");
     for (key, value) in labels {
         lines.push(format!(
             "Label        {} = {}",
@@ -179,7 +289,7 @@ fn summary(
         "CERTIFICATE",
         if passkeys { "  PASSKEYS" } else { "" }
     ));
-    for (name, custody, certificate, credentials) in rows {
+    for (index, (name, custody, certificate, credentials)) in rows.into_iter().enumerate() {
         let count = if passkeys {
             format!(
                 "  {}",
@@ -193,6 +303,10 @@ fn summary(
         lines.push(format!(
             "{name:<width$}  {custody:<method_width$}  {certificate:<17}{count}"
         ));
+        if let Some(v2) = &data.v2 {
+            let (kind, key) = &v2.subkeys[index];
+            lines.push(format!("  {kind} subkey {}", selected_key(key, verbose)));
+        }
     }
     if passkeys {
         lines.push("Multiple included passkeys still contribute one share per holder.".into());
@@ -205,10 +319,7 @@ fn summary(
     if verbose {
         lines.push("\nIdentifiers & verification".into());
         lines.push(format!("Bundle ID: {id}"));
-        lines.push(format!(
-            "Bundle hash: {}",
-            hex::encode(deterministic_bundle_hash(bundle).with_context(Ctx::new("hash bundle"))?)
-        ));
+        lines.push(format!("Bundle hash: {}", data.hash));
         // Match Dashboard hashing of the exact UTF-8 public-key text.
         lines.push(format!(
             "Public key SHA-256: {}",
@@ -245,6 +356,8 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
         let view = bundle.recovery();
         let mut lines = vec![
             "Legacy V0 — no Keymaker generation proof".to_owned(),
+            "Profile      ImportedV0 · no fixed subkey selection or minimum share transport"
+                .to_owned(),
             format!(
                 "Quorum       {} of {} holders · External PGP",
                 view.threshold, view.max
@@ -299,7 +412,6 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
 mod tests {
     use super::*;
     use clap::Parser;
-    use keymaker_models::generate_quorum::v1;
     use sequoia_openpgp::{cert::CertBuilder, serialize::SerializeInto};
 
     fn fixture() -> GenerateQuorumBundle {
@@ -340,7 +452,9 @@ mod tests {
     fn summary_covers_custody_counts_hashes_and_sanitization() {
         let mut bundle = fixture();
         for kind in ["mixed", "pgp", "passkey"] {
-            let GenerateQuorumBundle::V1(data) = &mut bundle;
+            let GenerateQuorumBundle::V1(data) = &mut bundle else {
+                panic!("V1 fixture")
+            };
             if kind == "pgp" {
                 data.keyring.remove(1);
                 data.max = 1;
@@ -356,7 +470,7 @@ mod tests {
                 };
             }
             let text = summary(
-                &bundle,
+                &Inspection::unverified(bundle.clone()).unwrap(),
                 None,
                 &HolderNames::new(),
                 &options(),
@@ -385,7 +499,9 @@ mod tests {
     #[test]
     fn verbose_and_verified_timestamp_are_explicit() {
         let bundle = fixture();
-        let GenerateQuorumBundle::V1(data) = &bundle;
+        let GenerateQuorumBundle::V1(data) = &bundle else {
+            panic!("V1 fixture")
+        };
         let Key::OpenPGP { cert } = &data.keyring[0] else {
             unreachable!()
         };
@@ -394,6 +510,7 @@ mod tests {
             .fingerprint()
             .to_string();
         let names = [(fingerprint.clone(), "alice".into())].into();
+        let bundle = Inspection::unverified(bundle).unwrap();
         let mut opts = options();
         opts.unverified = false;
         opts.keymaker_pcr_policy = Some("trusted.json".into());
@@ -438,7 +555,7 @@ mod tests {
 
     #[test]
     fn platform_title_overrides_saved_name_only_in_verified_mode() {
-        let bundle = fixture();
+        let bundle = Inspection::unverified(fixture()).unwrap();
         let mut opts = options();
         opts.unverified = false;
         let text = summary(
@@ -475,15 +592,21 @@ mod tests {
     #[test]
     fn unverified_skips_policy_but_rejects_malformed_contents() {
         let bundle = fixture();
+        let (loaded, at) = load(&envelope(&bundle), &options(), None).unwrap();
+        assert_eq!(at, None);
+        assert_eq!(loaded.id, [1; 16]);
         assert_eq!(
-            load(&envelope(&bundle), &options(), None).unwrap(),
-            (bundle, None)
+            loaded.hash,
+            crate::secrets::unverified_content_hash(&bundle).unwrap()
         );
         assert!(load("{}", &options(), None).is_err());
         assert!(load("not json", &options(), None).is_err());
         let mut bundle = fixture();
-        let GenerateQuorumBundle::V1(data) = &mut bundle;
+        let GenerateQuorumBundle::V1(data) = &mut bundle else {
+            panic!("V1 fixture")
+        };
         data.threshold = 0;
+        let bundle = Inspection::unverified(bundle).unwrap();
         assert!(
             summary(
                 &bundle,

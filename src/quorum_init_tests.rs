@@ -62,11 +62,13 @@ fn direct_rejects_mixed_and_webauthn() {
         user_id: Uuid::new_v4(),
         key_source: "existing_pgp",
         pgp_key_id: Some(Uuid::new_v4()),
+        primary_fingerprint: Some("AB".repeat(20)),
     };
     let web = Participant {
         user_id: Uuid::new_v4(),
         key_source: "caution_backed_pgp",
         pgp_key_id: None,
+        primary_fingerprint: None,
     };
     assert!(validate_direct(true, std::slice::from_ref(&pgp)).is_ok());
     assert!(validate_direct(false, std::slice::from_ref(&web)).is_ok());
@@ -93,20 +95,33 @@ fn pgp_override_accepts_user_selector_and_registration_uuid() {
     assert_eq!(parsed.key, PgpKeySelector::Id(key));
 }
 
+fn registered_key(profile: sequoia_openpgp::Profile) -> RegisteredKey {
+    let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+        .set_profile(profile)
+        .unwrap()
+        .generate()
+        .unwrap();
+    RegisteredKey {
+        id: Uuid::new_v4(),
+        fingerprint: cert.fingerprint().to_hex(),
+        public_key: armor(&cert),
+    }
+}
+
 #[test]
 fn fingerprints_resolve_to_the_same_registration_uuid_payload() {
-    for size in [40, 64] {
-        let fingerprint = "aB".repeat(size / 2);
+    for profile in [
+        sequoia_openpgp::Profile::RFC4880,
+        sequoia_openpgp::Profile::RFC9580,
+    ] {
+        let key = registered_key(profile);
+        let fingerprint = key.fingerprint.clone();
         let member = Member {
             user_id: Uuid::new_v4(),
             username: "alice".into(),
             webauthn_credentials: 2,
             webauthn_uv_credentials: 1,
-            pgp_keys: vec![RegisteredKey {
-                id: Uuid::new_v4(),
-                fingerprint: fingerprint.clone(),
-                public_key: "selected certificate".into(),
-            }],
+            pgp_keys: vec![key],
         };
         let mut opts = options(vec![member.user_id]);
         let expected =
@@ -153,20 +168,12 @@ fn fingerprint_selection_is_user_scoped_and_requires_one_active_match() {
         username: "alice".into(),
         webauthn_credentials: 1,
         webauthn_uv_credentials: 1,
-        pgp_keys: vec![RegisteredKey {
-            id: Uuid::new_v4(),
-            fingerprint: "ab".repeat(20),
-            public_key: "alice cert".into(),
-        }],
+        pgp_keys: vec![registered_key(sequoia_openpgp::Profile::RFC4880)],
     };
     let bob = Member {
         user_id: Uuid::new_v4(),
         username: "bob".into(),
-        pgp_keys: vec![RegisteredKey {
-            id: Uuid::new_v4(),
-            fingerprint: "cd".repeat(20),
-            public_key: "bob cert".into(),
-        }],
+        pgp_keys: vec![registered_key(sequoia_openpgp::Profile::RFC4880)],
         ..alice.clone()
     };
     let mut opts = options(vec![alice.user_id]);
@@ -204,29 +211,50 @@ fn fingerprint_selection_is_user_scoped_and_requires_one_active_match() {
 }
 
 #[test]
+fn automatic_and_uuid_selection_check_the_registered_primary() {
+    let mut key = registered_key(sequoia_openpgp::Profile::RFC4880);
+    key.fingerprint = "ab".repeat(20);
+    let member = Member {
+        user_id: Uuid::new_v4(),
+        username: "alice".into(),
+        webauthn_credentials: 0,
+        webauthn_uv_credentials: 0,
+        pgp_keys: vec![key],
+    };
+    let mut opts = options(vec![member.user_id]);
+    for selection in [
+        vec![],
+        vec![format!("alice={}", member.pgp_keys[0].id).parse().unwrap()],
+    ] {
+        opts.pgp_keys = selection;
+        let error =
+            select_participants(&opts, std::slice::from_ref(&member), false, false).unwrap_err();
+        assert!(error.to_string().contains("registered PGP fingerprint"));
+    }
+}
+
+#[test]
 fn creation_summary_uses_names_custody_and_fingerprints() {
     let member = Member {
         user_id: Uuid::new_v4(),
         username: "alice".into(),
         webauthn_credentials: 2,
         webauthn_uv_credentials: 1,
-        pgp_keys: vec![RegisteredKey {
-            id: Uuid::new_v4(),
-            fingerprint: "AB".repeat(20),
-            public_key: "cert".into(),
-        }],
+        pgp_keys: vec![registered_key(sequoia_openpgp::Profile::RFC4880)],
     };
     let mut participant = Participant {
         user_id: member.user_id,
         key_source: "existing_pgp",
         pgp_key_id: Some(member.pgp_keys[0].id),
+        primary_fingerprint: Some(member.pgp_keys[0].fingerprint.clone()),
     };
     assert_eq!(
         participant_summary(&member, &participant),
-        format!("alice · External PGP · {}", "AB".repeat(20))
+        format!("alice · External PGP · {}", member.pgp_keys[0].fingerprint)
     );
     participant.key_source = "caution_backed_pgp";
     participant.pgp_key_id = None;
+    participant.primary_fingerprint = None;
     assert_eq!(
         participant_summary(&member, &participant),
         "alice · Passkey · Caution Enclave-held key"
@@ -245,14 +273,10 @@ fn multiple_registered_keys_prompt_without_a_selector() {
         username: "alice".into(),
         webauthn_credentials: 2,
         webauthn_uv_credentials: 1,
-        pgp_keys: ["ab", "cd"]
-            .into_iter()
-            .map(|prefix| RegisteredKey {
-                id: Uuid::new_v4(),
-                fingerprint: prefix.repeat(20),
-                public_key: prefix.into(),
-            })
-            .collect(),
+        pgp_keys: vec![
+            registered_key(sequoia_openpgp::Profile::RFC4880),
+            registered_key(sequoia_openpgp::Profile::RFC4880),
+        ],
     };
     let mut opts = options(vec![]);
     opts.holders = vec!["alice=external-pgp".parse().unwrap()];
@@ -265,18 +289,34 @@ fn multiple_registered_keys_prompt_without_a_selector() {
         .unwrap();
     assert_eq!(prompts, 1);
     assert_eq!(selected[0].pgp_key_id, Some(member.pgp_keys[1].id));
-    assert_eq!(certificates, vec!["cd"]);
-    assert!(
-        select_participants_with_choice(&opts, &[member], false, false, |_| panic!(
-            "noninteractive prompt"
-        ))
-        .is_err()
-    );
+    assert_eq!(certificates, vec![member.pgp_keys[1].public_key.clone()]);
+    for profile in [Profile::Classical, Profile::HybridRequired] {
+        opts.profile = profile;
+        let error = select_participants_with_choice(
+            &opts,
+            std::slice::from_ref(&member),
+            false,
+            false,
+            |_| panic!("noninteractive prompt"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--pgp-key USER=KEY"), "{error}");
+        assert_eq!(
+            error.contains("WebAuthn"),
+            profile == Profile::Classical,
+            "{error}"
+        );
+    }
 }
 
 fn options(users: Vec<Uuid>) -> Options {
     Options {
         keyring: None,
+        keyring_file: None,
+        hybrid_local: None,
+        profile: Profile::Classical,
+        classical_holders: vec![],
         threshold: None,
         max: None,
         no_upload: false,
@@ -311,8 +351,7 @@ fn selection_requires_explicit_webauthn_and_pgp_ownership() {
     assert!(certs.is_empty());
     member.pgp_keys.push(RegisteredKey {
         id: key,
-        fingerprint: "test".into(),
-        public_key: "test certificate".into(),
+        ..registered_key(sequoia_openpgp::Profile::RFC4880)
     });
     opts.pgp_keys.push(PgpSelection {
         user: UserSelector::Id(user),
@@ -320,7 +359,7 @@ fn selection_requires_explicit_webauthn_and_pgp_ownership() {
     });
     let (holders, certs) = select_participants(&opts, &[member.clone()], false, false).unwrap();
     assert_eq!(holders[0].key_source, "existing_pgp");
-    assert_eq!(certs, vec!["test certificate"]);
+    assert_eq!(certs, vec![member.pgp_keys[0].public_key.clone()]);
     opts.pgp_keys[0].key = PgpKeySelector::Id(Uuid::new_v4());
     assert!(select_participants(&opts, &[member], false, false).is_err());
 }
@@ -442,10 +481,10 @@ fn warns_on_cv25519_encryption_subkey() {
         warnings,
         [
             format!(
-                "Holder {cv_fingerprint} encrypts with a 256-bit elliptic-curve key (Cv25519), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+                "Holder {cv_fingerprint} uses a 256-bit curve key (Cv25519). Prefer RSA-3072 or larger, or P-384. This holder still works."
             ),
             format!(
-                "Holder {p256_fingerprint} encrypts with a 256-bit elliptic-curve key (NIST P-256), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+                "Holder {p256_fingerprint} uses a 256-bit curve key (NIST P-256). Prefer RSA-3072 or larger, or P-384. This holder still works."
             ),
         ]
     );
@@ -494,7 +533,7 @@ fn armored_holder_with_extra_subkey(
                 .unwrap(),
         )
         .unwrap();
-    let cert = cert
+    let (cert, _) = cert
         .insert_packets(vec![Packet::from(key), binding.into()])
         .unwrap();
     let mut bytes = Vec::new();
@@ -523,11 +562,8 @@ fn warns_for_secp256k1_and_x25519_subkeys_through_the_real_path() {
         },
     );
     let (x25519, x25519_fingerprint) = armored_holder_with_extra_subkey(
-        PublicKeyAlgorithm::Unknown(25),
-        PublicKey::Unknown {
-            mpis: Box::new([]),
-            rest: vec![9u8; 32].into_boxed_slice(),
-        },
+        PublicKeyAlgorithm::X25519,
+        PublicKey::X25519 { u: [9; 32] },
     );
     // Each holder also has an RSA-3072 storage-encryption subkey and is otherwise valid.
     let warnings = unique_certificates(&[secp256k1, x25519]).unwrap();
@@ -535,10 +571,10 @@ fn warns_for_secp256k1_and_x25519_subkeys_through_the_real_path() {
         warnings,
         [
             format!(
-                "Holder {secp_fingerprint} encrypts with a 256-bit elliptic-curve key (secp256k1), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+                "Holder {secp_fingerprint} uses a 256-bit curve key (secp256k1). Prefer RSA-3072 or larger, or P-384. This holder still works."
             ),
             format!(
-                "Holder {x25519_fingerprint} encrypts with a 256-bit elliptic-curve key (X25519), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works."
+                "Holder {x25519_fingerprint} uses a 256-bit curve key (X25519). Prefer RSA-3072 or larger, or P-384. This holder still works."
             ),
         ]
     );
@@ -602,14 +638,10 @@ fn ecc_256_labels_cover_every_listed_key_type() {
         ecc_256_label(PublicKeyAlgorithm::RSAEncryptSign, &rsa),
         None
     );
-    // v6 X25519 (public-key algorithm 25) has no sequoia 1.x variant.
     assert_eq!(
         ecc_256_label(
-            PublicKeyAlgorithm::Unknown(25),
-            &PublicKey::Unknown {
-                mpis: Box::new([]),
-                rest: Box::new([])
-            }
+            PublicKeyAlgorithm::X25519,
+            &PublicKey::X25519 { u: [9; 32] }
         ),
         Some("X25519")
     );
@@ -893,11 +925,7 @@ fn username_resolution_preserves_order_and_uuid_payloads() {
             username: name.into(),
             webauthn_credentials: 1,
             webauthn_uv_credentials: 1,
-            pgp_keys: vec![RegisteredKey {
-                id: Uuid::new_v4(),
-                fingerprint: name.into(),
-                public_key: name.into(),
-            }],
+            pgp_keys: vec![registered_key(sequoia_openpgp::Profile::RFC4880)],
         })
         .collect();
     let ids = options(vec![members[1].user_id, members[0].user_id]);
@@ -1021,11 +1049,7 @@ fn per_holder_custody_is_explicit_and_mixed() {
         Member {
             user_id: bob,
             username: "bob".into(),
-            pgp_keys: vec![RegisteredKey {
-                id: Uuid::new_v4(),
-                fingerprint: "bob-key".into(),
-                public_key: "public certificate".into(),
-            }],
+            pgp_keys: vec![registered_key(sequoia_openpgp::Profile::RFC4880)],
             webauthn_credentials: 1,
             webauthn_uv_credentials: 1,
         },
@@ -1171,4 +1195,276 @@ fn passkey_eligibility_fails_closed_on_unknown_uv_and_oversized_snapshots() {
             (1..=64).contains(&count)
         );
     }
+}
+
+#[test]
+fn profile_defaults_to_classical() {
+    let parsed = TestCli::try_parse_from(["caution", "init", "pgp.asc"]).unwrap();
+    let crate::SecretCommands::Init(opts) = parsed.secret else {
+        panic!("init")
+    };
+    assert_eq!(opts.profile, Profile::Classical);
+    let parsed = crate::Cli::try_parse_from([
+        "caution",
+        "quorum",
+        "init",
+        "--keyring",
+        "pgp.asc",
+        "--profile",
+        "hybrid-required",
+        "--classical-holder",
+        &"AB".repeat(20),
+        "--threshold",
+        "2",
+    ])
+    .unwrap();
+    let crate::Commands::Secret {
+        command: crate::SecretCommands::Init(opts),
+    } = parsed.command
+    else {
+        panic!("init")
+    };
+    assert_eq!(opts.profile, Profile::HybridRequired);
+    assert_eq!(opts.classical_holders, ["ab".repeat(20)]);
+}
+
+#[test]
+fn prints_remaining_pq_shares() {
+    assert_eq!(
+        remaining_pq_shares(3, 1).unwrap(),
+        "An attacker who breaks every classical key still needs 2 of the post-quantum shares."
+    );
+}
+
+#[test]
+fn hybrid_rejects_classical_at_threshold() {
+    let mut opts = options(vec![]);
+    opts.profile = Profile::HybridRequired;
+    opts.threshold = Some(2);
+    opts.classical_holders = vec!["11".repeat(20), "22".repeat(20)];
+    let error = opts.validate_profile().unwrap_err().to_string();
+    assert!(
+        error.contains("classical holder count 2") && error.contains("threshold 2"),
+        "{error}"
+    );
+    opts.profile = Profile::Classical;
+    assert!(opts.validate_profile().is_err());
+}
+
+use crate::tests::hybrid::hybrid_cert;
+
+fn armor(cert: &Cert) -> String {
+    let mut bytes = Vec::new();
+    cert.armored().serialize(&mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn hybrid_selects_exactly_one_live_subkey_per_holder() {
+    let a = hybrid_cert(1);
+    let b = hybrid_cert(1);
+    let certs = [armor(&a), armor(&b)];
+    let classical = [hex::encode(b.fingerprint().as_bytes())];
+    let holders = select_hybrid_holders(&certs, &classical, 2).unwrap();
+    assert!(matches!(holders[0], v2::Holder::Hybrid { .. }));
+    assert_eq!(holders[0].encryption_key().algorithm(), 35);
+    assert!(matches!(holders[1], v2::Holder::Classical { .. }));
+    assert_eq!(holders[1].encryption_key().algorithm(), 18);
+    assert!(select_hybrid_holders(&certs, &["aa".repeat(20)], 2).is_err());
+    for count in [0, 2] {
+        let bad = hybrid_cert(count);
+        let error = select_hybrid_holders(&[armor(&bad)], &[], 1)
+            .unwrap_err()
+            .to_string();
+        for word in [
+            &bad.fingerprint().to_string(),
+            "sq",
+            "rPGP",
+            "OpenPGP.js",
+            "GopenPGP",
+            "GnuPG",
+        ] {
+            assert!(error.contains(word), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hybrid_failure_does_not_retry_v1() {
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = dir.path().join("keys.asc");
+    let policy = dir.path().join("policy.json");
+    let classical = hybrid_cert(0);
+    let fp = hex::encode(classical.fingerprint().as_bytes());
+    fs::write(
+        &keyring,
+        [armor(&hybrid_cert(1)), armor(&classical)].concat(),
+    )
+    .unwrap();
+    fs::write(
+        &policy,
+        json!({"sets":[{"pcrs":{"0":"ab".repeat(48),"1":"ab".repeat(48),"2":"ab".repeat(48)}}]})
+            .to_string(),
+    )
+    .unwrap();
+    for (direct, profile, status) in [
+        (false, Profile::Classical, StatusCode::BAD_REQUEST),
+        (false, Profile::HybridRequired, StatusCode::BAD_REQUEST),
+        (
+            false,
+            Profile::HybridRequired,
+            StatusCode::TEMPORARY_REDIRECT,
+        ),
+        (
+            true,
+            Profile::HybridRequired,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let posts = calls.clone();
+        let path = if direct {
+            "/generate_quorum"
+        } else {
+            "/api/quorum-bundles/from-org-users"
+        };
+        let app = Router::new()
+            .route(
+                "/api/access-tokens/me",
+                get(|| async { Json(json!({"organization_id":Uuid::from_u128(1)})) }),
+            )
+            .route(
+                path,
+                post(move |Json(body): Json<Value>| {
+                    posts.lock().unwrap().push(body);
+                    async move {
+                        (
+                            status,
+                            [("location", path)],
+                            Json(json!({"error":"unsupported profile"})),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = ApiClient {
+            base_url: url.clone(),
+            client: reqwest::Client::new(),
+            config_path: dir.path().join("session.json"),
+            deployment_path: None,
+            verbose: false,
+            qr: false,
+            access_token: Some("test-token".into()),
+            workdir: None,
+        };
+        let mut opts = options(vec![]);
+        opts.threshold = Some(2);
+        opts.profile = profile;
+        if profile == Profile::HybridRequired {
+            opts.classical_holders.push(fp.clone());
+        }
+        opts.keyring = Some(keyring.clone());
+        opts.keymaker_pcr_policy = Some(policy.clone());
+        opts.keymaker_url = direct.then_some(url);
+        opts.no_upload = direct;
+        let error = run_inner(&client, opts, false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(status.as_str()) && error.contains("not retried"),
+            "{error}"
+        );
+        server.abort();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let body = &calls[0];
+        if direct {
+            assert_eq!(body["version"], "V2");
+            assert_eq!(body["application_scope"], "Standalone");
+            assert_eq!(
+                body["keyring"][0]["Hybrid"]["encryption_key"]["algorithm"],
+                35
+            );
+        } else if profile == Profile::HybridRequired {
+            assert_eq!(body["profile"], "hybrid_required");
+            assert_eq!(body["classical_holders"], json!([fp]));
+            assert_eq!(body["allow_caution_backed_keys"], false);
+        } else {
+            assert!(body.get("profile").is_none() && body.get("classical_holders").is_none());
+        }
+    }
+}
+
+#[test]
+fn hybrid_response_must_match_scope_profile_and_selected_keys() {
+    let certs = [armor(&hybrid_cert(1)), armor(&hybrid_cert(1))];
+    let selection = HybridSelection {
+        keyring: select_hybrid_holders(&certs, &[], 2).unwrap(),
+        scope: ApplicationScope::Organization {
+            organization_id: [3; 16],
+        },
+    };
+    // Exercise the selection comparison separately from Locksmith's proof and packet checks.
+    let mut data = v2::GenerateQuorumResponse {
+        bundle_id: [1; 16],
+        label: Default::default(),
+        threshold: 2,
+        max: 2,
+        keyring: selection.keyring.clone(),
+        application_scope: selection.scope.clone(),
+        crypto_profile: v2::CRYPTO_PROFILE.into(),
+        derivation_profile: v2::DERIVATION_PROFILE.into(),
+        minimum_share_transport: v2::MINIMUM_SHARE_TRANSPORT.into(),
+        shardfile: String::new(),
+        public_key: String::new(),
+        application_key: selection.keyring[0].encryption_key().clone(),
+    };
+    selection.check(&data).unwrap();
+    data.application_scope = ApplicationScope::Standalone;
+    assert!(selection.check(&data).is_err());
+    data.application_scope = ApplicationScope::Organization {
+        organization_id: [4; 16],
+    };
+    assert!(selection.check(&data).is_err());
+    data.application_scope = selection.scope.clone();
+    data.crypto_profile = "classical".into();
+    assert!(selection.check(&data).is_err());
+    data.crypto_profile = v2::CRYPTO_PROFILE.into();
+    let Holder::Hybrid { encryption_key, .. } = &mut data.keyring[0] else {
+        unreachable!()
+    };
+    *encryption_key = selection.keyring[1].encryption_key().clone();
+    assert!(selection.check(&data).is_err());
+}
+
+#[test]
+fn classical_holder_needs_one_classical_storage_subkey() {
+    use sequoia_openpgp::cert::CertBuilder;
+    let (card, _) = CertBuilder::new()
+        .add_userid("ambiguous")
+        .add_signing_subkey()
+        .add_authentication_subkey()
+        .add_storage_encryption_subkey()
+        .add_storage_encryption_subkey()
+        .generate()
+        .unwrap();
+    let fp = card.fingerprint();
+    let error = select_hybrid_holders(
+        &[armor(&card), armor(&hybrid_cert(1))],
+        &[hex::encode(fp.as_bytes())],
+        2,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(&fp.to_string()) && error.contains("exactly one live classical"));
 }

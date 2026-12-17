@@ -145,7 +145,7 @@ impl Record {
     }
 }
 
-fn platform_key(raw: &str) -> Result<String, Error> {
+pub(crate) fn platform_key(raw: &str) -> Result<String, Error> {
     let mut url = reqwest::Url::parse(raw).with_context(Ctx::new("invalid Platform URL"))?;
     if !matches!(url.scheme(), "https" | "http")
         || url.host_str().is_none()
@@ -186,16 +186,17 @@ fn configured_url(raw: &str) -> Result<String, Error> {
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
+pub(crate) fn trust_dir(root: &Path, platform: &str) -> PathBuf {
+    root.join("services")
+        .join(hex::encode(Sha256::digest(platform.as_bytes())))
+}
 fn record_path(client: &ApiClient, service: Service) -> Result<PathBuf, Error> {
     let platform = platform_key(&client.base_url)?;
     let root = client
         .config_path
         .parent()
         .ok_or_else(|| Error::invalid("CLI configuration directory unavailable"))?;
-    Ok(root
-        .join("services")
-        .join(hex::encode(Sha256::digest(platform.as_bytes())))
-        .join([service.id(), ".json"].concat()))
+    Ok(trust_dir(root, &platform).join([service.id(), ".json"].concat()))
 }
 fn read_record(client: &ApiClient, service: Service) -> Result<Option<Record>, Error> {
     let path = record_path(client, service)?;
@@ -218,7 +219,7 @@ fn read_record(client: &ApiClient, service: Service) -> Result<Option<Record>, E
     record.policy_text()?;
     Ok(Some(record))
 }
-fn save_record(path: &Path, record: &Record) -> Result<(), Error> {
+pub(crate) fn save_record(path: &Path, record: &impl Serialize) -> Result<(), Error> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::invalid("service trust directory unavailable"))?;

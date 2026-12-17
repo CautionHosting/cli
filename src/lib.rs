@@ -42,6 +42,7 @@ mod pgp_keys;
 mod quorum_init;
 mod quorum_inspect;
 mod quorum_legacy;
+mod quorum_trust;
 mod quorum_upload;
 mod secrets;
 mod service_trust;
@@ -657,7 +658,11 @@ enum Commands {
         #[command(subcommand)]
         command: CapacityCommands,
     },
-    #[command(about = "Manage cryptographic secrets", alias = "secrets")]
+    #[command(
+        about = "Manage cryptographic secrets",
+        alias = "secrets",
+        visible_alias = "quorum"
+    )]
     Secret {
         #[command(subcommand)]
         command: SecretCommands,
@@ -889,12 +894,14 @@ enum SecretCommands {
         after_help = "Always saves .caution/quorum-bundle.json and .caution/keymaker-pcr-policy.json in the current directory. Redirected stdout also receives the bundle JSON."
     )]
     Init(quorum_init::Options),
-    #[command(about = "Upload a saved proofed V1 bundle without generating a new quorum")]
+    #[command(about = "Upload a saved proofed V1 or V2 bundle without generating a new quorum")]
     Upload(quorum_upload::Options),
     #[command(about = "Import historical PGP quorum metadata without reconstructing its secret")]
     ImportLegacy(quorum_legacy::Options),
     #[command(about = "Inspect a saved quorum bundle (verifies its proof by default)")]
     Inspect(quorum_inspect::Options),
+    #[command(about = "Verify a replacement quorum bundle and confirm its new hash")]
+    Trust(quorum_trust::Options),
     #[command(about = "Encrypt env file values into .caution/secrets/*.asc")]
     Encrypt {
         #[arg(help = "Env keys to encrypt (defaults to every key in the env file)")]
@@ -2440,16 +2447,7 @@ impl ApiClient {
             .map(|token| token.trim().to_string())
             .filter(|token| !token.is_empty());
 
-        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(30));
-        if let Some(token) = &access_token {
-            let mut default_headers = reqwest::header::HeaderMap::new();
-            let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_source| ApiClientNewError::InvalidAccessToken {
-                    location: std::panic::Location::caller(),
-                })?;
-            default_headers.insert(reqwest::header::AUTHORIZATION, value);
-            builder = builder.default_headers(default_headers);
-        }
+        let builder = Self::http_builder(access_token.as_deref())?;
 
         Ok(Self {
             base_url: base_url.to_string(),
@@ -2465,6 +2463,23 @@ impl ApiClient {
             access_token,
             workdir,
         })
+    }
+
+    fn http_builder(
+        access_token: Option<&str>,
+    ) -> Result<reqwest::ClientBuilder, ApiClientNewError> {
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(30));
+        if let Some(token) = access_token {
+            let mut default_headers = reqwest::header::HeaderMap::new();
+            let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_source| ApiClientNewError::InvalidAccessToken {
+                    location: std::panic::Location::caller(),
+                })?;
+            default_headers.insert(reqwest::header::AUTHORIZATION, value);
+            builder = builder.default_headers(default_headers);
+        }
+
+        Ok(builder)
     }
 
     /// A synthetic, non-expiring config used when an access token supplies the
@@ -3946,6 +3961,7 @@ fn runs_without_platform(command: &Commands) -> bool {
             | Commands::Secret {
                 command: SecretCommands::Keygen { .. }
                     | SecretCommands::Inspect(_)
+                    | SecretCommands::Trust(_)
                     | SecretCommands::Encrypt { .. }
             }
     )
@@ -3954,7 +3970,7 @@ fn runs_without_platform(command: &Commands) -> bool {
 pub async fn run() -> Result<(), RunError> {
     use RunErrorCtx as Ctx;
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     output::verbose(cli.verbose, format!("API CLI v{}", env_notice::BUILD_ID));
     output::verbose(cli.verbose, format!("Gateway URL: {}", cli.url));
@@ -3962,6 +3978,13 @@ pub async fn run() -> Result<(), RunError> {
 
     validate_global_qr(&cli.command, cli.qr)?;
     validate_retirement_target(&cli.command)?;
+    // Reject invalid holder counts before discovery or even a version check.
+    if let Commands::Secret {
+        command: SecretCommands::Init(options),
+    } = &mut cli.command
+    {
+        options.prepare().with_context(Ctx::command_dispatch())?;
+    }
 
     // Refuse before dependency checks or API client initialization can touch state.
     if let Commands::Teardown { options } = &cli.command {
@@ -4019,7 +4042,7 @@ pub async fn run() -> Result<(), RunError> {
     if !matches!(
         &cli.command,
         Commands::Secret {
-            command: SecretCommands::Inspect(_)
+            command: SecretCommands::Inspect(_) | SecretCommands::Trust(_)
         }
     ) && let Err(e) = check_dependencies(cli.verbose)
     {
@@ -4401,6 +4424,9 @@ pub async fn run() -> Result<(), RunError> {
                     .await
                     .with_context(Ctx::command_dispatch())?;
             }
+            SecretCommands::Trust(options) => {
+                quorum_trust::run(&client, options).with_context(Ctx::command_dispatch())?;
+            }
             SecretCommands::ImportLegacy(options) => {
                 quorum_legacy::run(&client, options)
                     .await
@@ -4462,6 +4488,13 @@ pub async fn run() -> Result<(), RunError> {
 
 #[cfg(test)]
 mod tests {
+    pub(crate) mod hybrid {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/hybrid.rs"
+        ));
+    }
+
     pub(crate) mod http_fixture {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -5887,8 +5920,9 @@ enclave "default" {
         .unwrap();
 
         let e2e_enabled_key =
-            measured_build_cache_key("deadbeef", &e2e_enabled, Some("steve-v1")).unwrap();
-        let e2e_disabled_key = measured_build_cache_key("deadbeef", &e2e_disabled, None).unwrap();
+            measured_build_cache_key("deadbeef", &e2e_enabled, Some("steve-v1"), None).unwrap();
+        let e2e_disabled_key =
+            measured_build_cache_key("deadbeef", &e2e_disabled, None, None).unwrap();
         assert_ne!(e2e_enabled_key, e2e_disabled_key);
     }
 
@@ -5914,11 +5948,13 @@ enclave "default" {
         )
         .unwrap();
 
-        let e2e_v1 = measured_build_cache_key("deadbeef", &e2e_config, Some("steve-v1")).unwrap();
-        let e2e_v2 = measured_build_cache_key("deadbeef", &e2e_config, Some("steve-v2")).unwrap();
+        let e2e_v1 =
+            measured_build_cache_key("deadbeef", &e2e_config, Some("steve-v1"), None).unwrap();
+        let e2e_v2 =
+            measured_build_cache_key("deadbeef", &e2e_config, Some("steve-v2"), None).unwrap();
         assert_ne!(e2e_v1, e2e_v2);
 
-        let plain = measured_build_cache_key("deadbeef", &e2e_config, None).unwrap();
+        let plain = measured_build_cache_key("deadbeef", &e2e_config, None, None).unwrap();
         let config_json = serde_json::to_vec(&e2e_config).unwrap();
         assert_eq!(
             plain,

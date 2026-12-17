@@ -4,7 +4,7 @@ use crate::{
     quorum_init::{InitError, InitErrorCtx as Ctx},
 };
 use dterror::ResultExt;
-use keymaker_models::generate_quorum::{GenerateQuorumResponse, v1::Key};
+use keymaker_models::generate_quorum::{GenerateQuorumBundle, GenerateQuorumResponse, v1::Key};
 use locksmith::{
     client::SentShard,
     release::{self, *},
@@ -47,7 +47,11 @@ fn matched_names(bundle: &Value, rows: &[Value]) -> Option<HolderNames> {
         }
         let mut names = HolderNames::new();
         for (key, meta) in keys.iter().zip(metadata) {
-            let (custody, entry) = if let Some(entry) = key.get("OpenPGP") {
+            let (custody, entry) = if let Some(entry) = key
+                .get("OpenPGP")
+                .or_else(|| key.get("Hybrid"))
+                .or_else(|| key.get("Classical"))
+            {
                 ("pgp", entry)
             } else {
                 ("caution_backed", key.get("WebAuthn")?)
@@ -158,39 +162,47 @@ fn names_from_rows(bundle: &Value, rows: &[Value]) -> NameLookup {
     }
 }
 
-async fn lookup_names(client: &ApiClient, bundle: &Value) -> NameLookup {
+fn lookup_session(client: &ApiClient) -> Result<String, NameLookup> {
     let config = match client.load_config() {
         Ok(config) => config,
-        Err(_) if !client.config_path.exists() => return NameLookup::MissingSession,
-        Err(_) => return NameLookup::InvalidSession,
+        Err(_) if !client.config_path.exists() => return Err(NameLookup::MissingSession),
+        Err(_) => return Err(NameLookup::InvalidSession),
     };
     // Check the server before using any session, even when it has also expired.
     if !client.is_same_server(&config) {
-        return NameLookup::ServerMismatch {
+        return Err(NameLookup::ServerMismatch {
             selected: client.base_url.clone(),
             saved: config.server_url.unwrap_or_default(),
-        };
+        });
     }
     if client.is_session_expired(&config) {
-        return NameLookup::ExpiredSession;
+        return Err(NameLookup::ExpiredSession);
     }
-    // Custom session headers must not follow an API redirect to another host.
-    let Ok(http) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    Ok(config.session_id)
+}
+
+async fn lookup_names(client: &ApiClient, bundle: &Value) -> NameLookup {
+    let token = client.access_token();
+    let Ok(builder) = ApiClient::http_builder(token) else {
         return NameLookup::ApiFailure;
     };
+    // Neither credential may follow redirects.
+    let Ok(http) = builder.redirect(reqwest::redirect::Policy::none()).build() else {
+        return NameLookup::ApiFailure;
+    };
+    let mut request = http.get(format!("{}/api/quorum-bundles", client.base_url));
+    if token.is_none() {
+        let session = match lookup_session(client) {
+            Ok(session) => session,
+            Err(reason) => return reason,
+        };
+        request = request.header("X-Session-ID", session);
+    }
     let lookup = async {
-        let Ok(response) = http
-            .get(format!("{}/api/quorum-bundles", client.base_url))
-            .header("X-Session-ID", &config.session_id)
-            .send()
-            .await
-        else {
+        let Ok(response) = request.send().await else {
             return NameLookup::ApiFailure;
         };
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if token.is_none() && response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return NameLookup::ExpiredSession;
         }
         if !response.status().is_success() {
@@ -675,6 +687,9 @@ async fn recover_inner(
     generation_time: Option<std::time::SystemTime>,
     native: &mut RecoveryApproval,
 ) -> Result<SentShard, InitError> {
+    let GenerateQuorumBundle::V1(data) = &bundle.data else {
+        return Err(InitError::invalid("V2 bundles have no passkey holders"));
+    };
     let address = summary.address;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -835,8 +850,7 @@ async fn recover_inner(
         &complete,
     )
     .await?;
-    let latest = bundle.data.to_latest();
-    let Some(Key::WebAuthn { cert, .. }) = latest
+    let Some(Key::WebAuthn { cert, .. }) = data
         .keyring
         .get(usize::from(prepared.context.holder_position))
     else {
@@ -968,9 +982,7 @@ mod holder_selection_tests {
         let mut keys = Vec::new();
         let mut metadata = Vec::new();
         for (name, webauthn) in [("alice", false), ("bob", true)] {
-            let (cert, _) = CertBuilder::general_purpose(None, Some(name))
-                .generate()
-                .unwrap();
+            let (cert, _) = CertBuilder::general_purpose(Some(name)).generate().unwrap();
             let mut armor = Vec::new();
             cert.armored().serialize(&mut armor).unwrap();
             let cert_text = String::from_utf8(armor).unwrap();
@@ -1043,6 +1055,48 @@ mod holder_selection_tests {
         assert!(matched_names(&bundle, &[row, renamed]).is_none());
     }
 
+    const HYBRID_PRIMARY: &str = "D567CD8B99795F9FEE33F5459CF56C437777FA16";
+    const CLASSICAL_PRIMARY: &str = "A0927A7B1D471DA9AB461B9ABCC542B43F42574C";
+
+    fn v2_fixture() -> (Value, Value) {
+        let bundle: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/v2-bundle.json")).unwrap();
+        let row = json!({"data": bundle, "holders": [
+            {"custody": "pgp", "fingerprint": HYBRID_PRIMARY, "username": "alice"},
+            {"custody": "pgp", "fingerprint": CLASSICAL_PRIMARY, "username": "bob"}
+        ]});
+        (bundle, row)
+    }
+
+    #[test]
+    fn v2_holder_names_use_primary_fingerprints_for_inspect_and_send_shard() {
+        let (bundle, row) = v2_fixture();
+        let lookup = names_from_rows(&bundle, &[row]);
+        assert_eq!(
+            lookup,
+            NameLookup::Found(BundleDisplay {
+                holders: HolderNames::from([
+                    (HYBRID_PRIMARY.into(), "alice".into()),
+                    (CLASSICAL_PRIMARY.into(), "bob".into()),
+                ]),
+                name: None,
+            })
+        );
+        assert_eq!(lookup.message("inspect"), None);
+        assert_eq!(lookup.message("send-shard"), None);
+    }
+
+    #[test]
+    fn v2_holder_names_warn_on_mismatched_fingerprint() {
+        let (bundle, mut row) = v2_fixture();
+        row["holders"][1]["fingerprint"] = json!(HYBRID_PRIMARY);
+        let lookup = names_from_rows(&bundle, &[row]);
+        assert_eq!(lookup, NameLookup::InconsistentMetadata);
+        for command in ["inspect", "send-shard"] {
+            assert!(lookup.message(command).is_some());
+        }
+    }
+
     #[test]
     fn platform_name_requires_exact_unambiguous_bundle_match() {
         let (_, bundle, mut row) = fixture();
@@ -1094,6 +1148,89 @@ mod holder_selection_tests {
         assert_eq!(
             short_fingerprint("0123456789abcdef0123456789abcdef"),
             "01234567…89abcdef"
+        );
+    }
+
+    #[tokio::test]
+    async fn holder_lookup_uses_only_the_active_token() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (bundle, row) = v2_fixture();
+        let keys = ["Hybrid", "Classical"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Key::OpenPGP {
+                cert: bundle["data"]["keyring"][i][kind]["cert"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            })
+            .collect::<Vec<_>>();
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let redirect = format!("http://{}/redirected", target.local_addr().unwrap());
+        for (saved, status) in [
+            (false, StatusCode::OK),
+            (true, StatusCode::OK),
+            (true, StatusCode::UNAUTHORIZED),
+            (true, StatusCode::TEMPORARY_REDIRECT),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let location = redirect.clone();
+            let response = row.clone();
+            let app = Router::new().route(
+                "/api/quorum-bundles",
+                get(move |headers: HeaderMap| async move {
+                    seen.lock().unwrap().push(headers);
+                    (status, [("location", location)], Json([response]))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = ApiClient {
+                base_url: base_url.clone(),
+                client: reqwest::Client::new(),
+                config_path: dir.path().join("config.json"),
+                deployment_path: None,
+                verbose: false,
+                qr: false,
+                access_token: Some("test-token".into()),
+                workdir: None,
+            };
+            if saved {
+                std::fs::write(&client.config_path, json!({"session_id":"other-org", "expires_at":"2099-01-01T00:00:00Z","server_url":base_url}).to_string()).unwrap();
+            }
+            let inspect = bundle_display(&client, &bundle, "inspect").await;
+            let names = holder_names(&client, &bundle).await;
+            server.abort();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "saved={saved}, status={status}");
+            for headers in requests.iter() {
+                assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
+                assert!(!headers.contains_key("x-session-id"));
+            }
+            if status.is_success() {
+                assert_eq!(inspect.holders[HYBRID_PRIMARY], "alice");
+                assert_eq!(inspect.holders[CLASSICAL_PRIMARY], "bob");
+                assert_eq!(
+                    select_holder(&keys, Some("alice"), None, &names).unwrap(),
+                    (HYBRID_PRIMARY.into(), false)
+                );
+            } else {
+                assert!(inspect.holders.is_empty() && names.is_empty());
+            }
+        }
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -1261,10 +1398,10 @@ mod holder_selection_tests {
 
     #[test]
     fn keyring_filters_external_private_identities_and_preserves_ambiguity() {
-        let (a, _) = CertBuilder::general_purpose(None, Some("a@example.test"))
+        let (a, _) = CertBuilder::general_purpose(Some("a@example.test"))
             .generate()
             .unwrap();
-        let (b, _) = CertBuilder::general_purpose(None, Some("b@example.test"))
+        let (b, _) = CertBuilder::general_purpose(Some("b@example.test"))
             .generate()
             .unwrap();
         let holders = vec![
@@ -1293,7 +1430,7 @@ mod holder_selection_tests {
 
     #[test]
     fn unique_keyring_match_needs_no_prompt_and_explicit_holder_has_precedence() {
-        let (cert, _) = CertBuilder::general_purpose(None, Some("holder@example.test"))
+        let (cert, _) = CertBuilder::general_purpose(Some("holder@example.test"))
             .generate()
             .unwrap();
         let mut public = Vec::new();

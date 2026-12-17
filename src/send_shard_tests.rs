@@ -2,27 +2,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 
 use super::*;
+#[cfg(feature = "e2e-testing-unsafe")]
 use serde_json::json;
 
 #[test]
 fn deployment_release_uses_only_the_recorded_bundle() {
-    let org = vec![
-        json!({"bundle_hash": "aa", "data": {"n": 1}}),
-        json!({"bundle_hash": "bb", "data": {"n": 2}}),
-    ];
+    let text = include_str!("../tests/fixtures/v2-bundle.json").trim();
+    let hash = bundle_text_hash(text).unwrap();
+    let recorded = hash.as_str();
+    let org: Vec<OrganizationBundle> = serde_json::from_str(&format!(
+        r#"[{{"bundle_hash":"aa","data":{{"unsupported":true}}}},{{"bundle_hash":"{recorded}","data":{text}}}]"#
+    )).unwrap();
     // The recorded hash picks its organization bundle, never the first one.
     assert_eq!(
-        select_deployment_bundle(Some("bb"), None, None, &org).unwrap(),
-        ReleaseBundle::Org(json!({"n": 2}))
+        select_deployment_bundle(Some(recorded), None, None, &org).unwrap(),
+        ReleaseBundle::Org(text.to_owned())
     );
     // A matching local bundle is used as is; a different one is ignored.
     assert_eq!(
-        select_deployment_bundle(Some("bb"), None, Some(Some("bb")), &org).unwrap(),
+        select_deployment_bundle(Some(recorded), None, Some(Some(recorded)), &org).unwrap(),
         ReleaseBundle::Local
     );
     assert_eq!(
-        select_deployment_bundle(Some("bb"), None, Some(Some("aa")), &org).unwrap(),
-        ReleaseBundle::Org(json!({"n": 2}))
+        select_deployment_bundle(Some(recorded), None, Some(Some("aa")), &org).unwrap(),
+        ReleaseBundle::Org(text.to_owned())
     );
     assert!(matches!(
         select_deployment_bundle(Some("cc"), None, Some(Some("aa")), &org),
@@ -30,15 +33,15 @@ fn deployment_release_uses_only_the_recorded_bundle() {
     ));
     // An explicit bundle must be the one the deployment was built with.
     assert!(matches!(
-        select_deployment_bundle(Some("bb"), Some(Some("aa")), None, &org),
+        select_deployment_bundle(Some(recorded), Some(Some("aa")), None, &org),
         Err(BundleSelection::Mismatch { .. })
     ));
     assert!(matches!(
-        select_deployment_bundle(Some("bb"), Some(None), None, &org),
+        select_deployment_bundle(Some(recorded), Some(None), None, &org),
         Err(BundleSelection::Mismatch { .. })
     ));
     assert_eq!(
-        select_deployment_bundle(Some("bb"), Some(Some("bb")), None, &org).unwrap(),
+        select_deployment_bundle(Some(recorded), Some(Some(recorded)), None, &org).unwrap(),
         ReleaseBundle::Explicit
     );
     // Nothing recorded: only an explicit bundle is accepted.
@@ -50,6 +53,26 @@ fn deployment_release_uses_only_the_recorded_bundle() {
         select_deployment_bundle(None, Some(None), None, &org).unwrap(),
         ReleaseBundle::Explicit
     );
+}
+
+#[test]
+fn deployment_download_checks_the_raw_content_hash() {
+    let text = include_str!("../tests/fixtures/v2-bundle.json");
+    // Normalizing the duplicate label through Value would keep "b" and match this hash.
+    let normalized = text.replacen(r#""label": {}"#, r#""label": {"k":"b"}"#, 1);
+    let hash = bundle_text_hash(&normalized).unwrap();
+    for data in [
+        text.replacen(r#""label": {}"#, r#""label": {"k":"a","k":"b"}"#, 1),
+        include_str!("../tests/fixtures/imported-v0.json").to_owned(),
+    ] {
+        let org: Vec<OrganizationBundle> =
+            serde_json::from_str(&format!(r#"[{{"bundle_hash":"{hash}","data":{data}}}]"#))
+                .unwrap();
+        assert!(matches!(
+            select_deployment_bundle(Some(&hash), None, None, &org),
+            Err(BundleSelection::DownloadMismatch { .. })
+        ));
+    }
 }
 
 /// The API's `canonical_hash` of the same fixture (`BUNDLE` in the

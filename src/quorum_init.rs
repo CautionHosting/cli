@@ -15,11 +15,12 @@ use dterror::{BoxError, CtxError, Location, ResultExt};
 use keymaker_models::generate_quorum::{
     GenerateQuorumRequest, GenerateQuorumResponse,
     v1::{self, Key},
+    v2::{self, ApplicationScope, Holder, KeyIdentity, MAX_HOLDERS},
 };
-use locksmith::bundle::KeymakerPcrPolicy;
+use locksmith::bundle::{KeymakerPcrPolicy, LoadedBundle, RecoverySource};
 use sequoia_openpgp::{
     Cert,
-    cert::CertParser,
+    cert::{CertParser, raw::RawCertParser},
     parse::Parse,
     policy::{NullPolicy, StandardPolicy},
     serialize::Serialize as _,
@@ -32,7 +33,7 @@ use std::{
     fs,
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use uuid::Uuid;
 
@@ -60,10 +61,29 @@ impl InitError {
 }
 use InitErrorCtx as Ctx;
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Profile {
+    Classical,
+    HybridRequired,
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct Options {
     /// Optional local public OpenPGP keyring; may accompany organization holders.
     pub keyring: Option<PathBuf>,
+    /// Local public OpenPGP keyring (alternative to the positional argument).
+    #[arg(long = "keyring", value_name = "FILE", conflicts_with = "keyring")]
+    keyring_file: Option<PathBuf>,
+    // Keep the same keyring from preflight through generation, even for a pipe.
+    #[arg(skip)]
+    hybrid_local: Option<Vec<String>>,
+    /// Require hybrid storage for a new V2 quorum, or keep classical V1.
+    #[arg(long, value_enum, default_value = "classical")]
+    profile: Profile,
+    /// Declare a classical or card holder by primary fingerprint. Repeat per holder.
+    #[arg(long = "classical-holder", value_name = "FINGERPRINT", value_parser = primary_fingerprint)]
+    classical_holders: Vec<String>,
     #[arg(long)]
     pub threshold: Option<u8>,
     #[arg(long)]
@@ -94,6 +114,94 @@ pub(crate) struct Options {
     /// Hosted mode defaults to the project policy or shared Platform trust, offering setup if absent.
     #[arg(long, value_name = "FILE")]
     pub keymaker_pcr_policy: Option<PathBuf>,
+}
+
+fn primary_fingerprint(text: &str) -> Result<String, InitError> {
+    normalized_fingerprint(text)
+        .filter(|fp| fp.len() == 40)
+        .map(|fp| fp.to_ascii_lowercase())
+        .ok_or_else(|| InitError::invalid("expected a 40-digit hexadecimal primary fingerprint"))
+}
+
+fn check_v2_holder_count(count: usize) -> Result<(), InitError> {
+    if count > usize::from(MAX_HOLDERS) {
+        return Err(InitError::invalid(format!(
+            "hybrid-required bundles support at most {MAX_HOLDERS} holders (got {count})"
+        )));
+    }
+    Ok(())
+}
+
+impl Options {
+    fn validate_profile(&self) -> Result<(), InitError> {
+        if self.profile == Profile::Classical {
+            if !self.classical_holders.is_empty() {
+                return Err(InitError::invalid(
+                    "--classical-holder requires --profile hybrid-required",
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(max) = self.max {
+            check_v2_holder_count(usize::from(max))?;
+        }
+        if self.caution_backed || self.holders.iter().any(|holder| holder.webauthn) {
+            return Err(InitError::invalid(
+                "hybrid-required only supports external PGP holders, including declared classical cards. WebAuthn is unsupported",
+            ));
+        }
+        if self.classical_holders.iter().collect::<HashSet<_>>().len()
+            != self.classical_holders.len()
+        {
+            return Err(InitError::invalid(
+                "duplicate --classical-holder fingerprint",
+            ));
+        }
+        remaining_pq_shares(self.threshold.unwrap_or(1), self.classical_holders.len())?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare(&mut self) -> Result<(), InitError> {
+        self.validate_profile()?;
+        if self.profile == Profile::HybridRequired && self.hybrid_local.is_none() {
+            self.hybrid_local = Some(self.local_certificates()?);
+        }
+        Ok(())
+    }
+
+    fn local_certificates(&self) -> Result<Vec<String>, InitError> {
+        // Each selector resolves to exactly one participant or fails discovery.
+        let selected = self.holders.len() + self.from_org_users.len();
+        if self.profile == Profile::HybridRequired {
+            check_v2_holder_count(selected)?;
+        }
+        let Some(path) = self.keyring.as_ref().or(self.keyring_file.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let text =
+            fs::read_to_string(path).with_context(Ctx::new("unable to read local PGP keyring"))?;
+        if self.profile == Profile::HybridRequired {
+            // Count certificate boundaries before parsing or serializing any full certificates.
+            let local = RawCertParser::from_bytes(&text)
+                .with_context(Ctx::new("invalid PGP keyring"))?
+                .try_fold(0, |count, cert| cert.map(|_| count + 1))
+                .with_context(Ctx::new("invalid PGP certificate"))?;
+            check_v2_holder_count(local + selected)?;
+        }
+        parse_certificates(&text, self.profile)
+    }
+}
+
+fn remaining_pq_shares(threshold: u8, classical: usize) -> Result<String, InitError> {
+    if classical >= usize::from(threshold) {
+        return Err(InitError::invalid(format!(
+            "classical holder count {classical} must be less than threshold {threshold}"
+        )));
+    }
+    let remaining = usize::from(threshold) - classical;
+    Ok(format!(
+        "An attacker who breaks every classical key still needs {remaining} of the post-quantum shares."
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -261,9 +369,15 @@ struct Participant {
     user_id: Uuid,
     key_source: &'static str,
     pgp_key_id: Option<Uuid>,
+    #[serde(skip)]
+    primary_fingerprint: Option<String>,
 }
 #[derive(Serialize)]
 struct HostedRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<Profile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    classical_holders: Option<&'a [String]>,
     name: &'a Option<String>,
     threshold: u8,
     participants: &'a [Participant],
@@ -272,6 +386,93 @@ struct HostedRequest<'a> {
     labels: &'a HashMap<String, String>,
     // Lets Platform refuse to store a bundle this CLI would reject.
     keymaker_pcr_policy: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct HostedResponse {
+    data: GenerateQuorumResponse,
+    id: Option<String>,
+}
+
+async fn organization_scope(
+    client: &ApiClient,
+    session: &str,
+) -> Result<ApplicationScope, InitError> {
+    #[derive(Deserialize)]
+    struct Identity {
+        organization_id: Uuid,
+    }
+    let path = if client.access_token().is_some() {
+        "/api/access-tokens/me"
+    } else {
+        "/api/users/me"
+    };
+    let identity: Identity = client
+        .get_protected_json(session, path, "get authenticated organization")
+        .await
+        .with_context(Ctx::new("unable to establish hosted quorum scope"))?;
+    Ok(ApplicationScope::Organization {
+        organization_id: *identity.organization_id.as_bytes(),
+    })
+}
+
+fn select_hybrid_holders(
+    certificates: &[String],
+    classical_holders: &[String],
+    threshold: u8,
+) -> Result<Vec<Holder>, InitError> {
+    let at = SystemTime::now();
+    let mut declared: HashSet<_> = classical_holders.iter().map(String::as_str).collect();
+    let mut holders = Vec::with_capacity(certificates.len());
+    for text in certificates {
+        let cert =
+            Cert::from_bytes(text).with_context(Ctx::new("invalid PGP holder certificate"))?;
+        let primary = cert.fingerprint();
+        let classical = declared.remove(hex::encode(primary.as_bytes()).as_str());
+        let mut candidates = cert
+            .keys()
+            .subkeys()
+            .filter_map(|subkey| {
+                KeyIdentity::from_subkey(&cert, &subkey.key().fingerprint(), at).ok()
+            })
+            .filter(|id| {
+                if classical {
+                    id.is_classical()
+                } else {
+                    id.algorithm() == 35
+                }
+            });
+        let (Some(encryption_key), None) = (candidates.next(), candidates.next()) else {
+            let kind = if classical {
+                "classical"
+            } else {
+                "algorithm-35 (ML-KEM-768+X25519)"
+            };
+            return Err(InitError::invalid(format!(
+                "Holder {primary} needs exactly one live {kind} storage-encryption subkey on a v4 certificate. For algorithm 35 use sq (Sequoia ≥ 2.4), rPGP 0.21 with pqc, OpenPGP.js or GopenPGP. GnuPG cannot make these keys."
+            )));
+        };
+        let cert = text.clone();
+        holders.push(if classical {
+            Holder::Classical {
+                cert,
+                encryption_key,
+            }
+        } else {
+            Holder::Hybrid {
+                cert,
+                encryption_key,
+            }
+        });
+    }
+    if let Some(fp) = declared.into_iter().next() {
+        return Err(InitError::invalid(format!(
+            "--classical-holder {fp} does not name a selected holder"
+        )));
+    }
+    v2::openpgp::validate_holders(threshold, holders.len() as u8, &holders, at)
+        .with_context(Ctx::new("invalid hybrid quorum holders"))?;
+    Ok(holders)
 }
 
 fn endpoint(
@@ -300,6 +501,10 @@ fn validate_direct(direct: bool, participants: &[Participant]) -> Result<(), Ini
 }
 
 fn public_certificates(text: &str) -> Result<Vec<String>, InitError> {
+    parse_certificates(text, Profile::Classical)
+}
+
+fn parse_certificates(text: &str, profile: Profile) -> Result<Vec<String>, InitError> {
     let parser =
         CertParser::from_bytes(text.as_bytes()).with_context(Ctx::new("invalid PGP keyring"))?;
     let mut result = Vec::new();
@@ -319,9 +524,11 @@ fn public_certificates(text: &str) -> Result<Vec<String>, InitError> {
                 .alive()
                 .revoked(false)
         };
-        if keys().for_signing().next().is_none()
-            || keys().for_authentication().next().is_none()
-            || keys().for_storage_encryption().next().is_none()
+        // V2 validates the selected subkey and all holder roles in the shared model.
+        if profile == Profile::Classical
+            && (keys().for_signing().next().is_none()
+                || keys().for_authentication().next().is_none()
+                || keys().for_storage_encryption().next().is_none())
         {
             return Err(InitError::invalid(
                 "each PGP holder needs signing, authentication and storage-encryption keys",
@@ -342,18 +549,14 @@ fn public_certificates(text: &str) -> Result<Vec<String>, InitError> {
     Ok(result)
 }
 
-/// Label of a 256-bit elliptic-curve encryption key, which a quantum computer could break.
-///
-/// Sequoia 1.x has no enum variant for secp256k1 or v6 X25519, so those are matched by curve
-/// OID and public-key algorithm number.
+/// Label of a 256-bit elliptic-curve encryption key.
 fn ecc_256_label(
     algo: PublicKeyAlgorithm,
     mpis: &sequoia_openpgp::crypto::mpi::PublicKey,
 ) -> Option<&'static str> {
     use sequoia_openpgp::types::Curve;
     const SECP256K1_OID: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x0A];
-    const X25519_ALGORITHM: u8 = 25;
-    if algo == PublicKeyAlgorithm::Unknown(X25519_ALGORITHM) {
+    if algo == PublicKeyAlgorithm::X25519 {
         return Some("X25519");
     }
     let sequoia_openpgp::crypto::mpi::PublicKey::ECDH { curve, .. } = mpis else {
@@ -371,18 +574,17 @@ fn ecc_256_label(
 /// One warning for a holder whose storage-encryption subkey is a 256-bit elliptic-curve key,
 /// naming the first matching curve. Never an error: the holder still works.
 ///
-/// This walk runs under `NullPolicy`: `StandardPolicy` rejects secp256k1 and algorithm-25
-/// (X25519) subkeys outright, so they would never reach the classifier and the CLI would warn
-/// on a smaller set than the dashboard. The uniqueness check keeps `StandardPolicy`.
+/// Include unsupported curves in the warning, even if policy would reject them.
 fn ecc_encryption_warning(cert: &Cert) -> Option<String> {
     let curve = cert
         .keys()
-        .with_policy(&NullPolicy::new(), None)
+        // SAFETY: advisory only. No key is accepted or selected under this policy.
+        .with_policy(&unsafe { NullPolicy::new() }, None)
         .revoked(false)
         .for_storage_encryption()
         .find_map(|key| ecc_256_label(key.key().pk_algo(), key.key().mpis()))?;
     Some(format!(
-        "Holder {} encrypts with a 256-bit elliptic-curve key ({curve}), which a quantum computer could break. Prefer RSA-3072 or larger, or P-384. This holder still works.",
+        "Holder {} uses a 256-bit curve key ({curve}). Prefer RSA-3072 or larger, or P-384. This holder still works.",
         cert.fingerprint()
     ))
 }
@@ -497,10 +699,11 @@ pub(crate) fn normalize_policy(text: &str) -> Result<String, InitError> {
 }
 
 fn check_quorum_parameters(
-    bundle: &v1::GenerateQuorumResponse,
+    bundle: &impl RecoverySource,
     threshold: u8,
     count: usize,
 ) -> Result<(), InitError> {
+    let bundle = bundle.recovery();
     if bundle.threshold != threshold || usize::from(bundle.max) != count {
         return Err(InitError::invalid(
             "Keymaker response does not match the requested quorum",
@@ -538,18 +741,8 @@ fn pgp_selection_menu(member: &Member, explicit: Option<bool>) -> String {
 
 fn participant_summary(member: &Member, participant: &Participant) -> String {
     let name = crate::share_release::terminal_label(&member.username);
-    match participant.pgp_key_id {
-        Some(id) => {
-            let key = member
-                .pgp_keys
-                .iter()
-                .find(|key| key.id == id)
-                .expect("resolved registered key");
-            format!(
-                "{name} · External PGP · {}",
-                crate::share_release::terminal_label(&key.fingerprint)
-            )
-        }
+    match &participant.primary_fingerprint {
+        Some(fingerprint) => format!("{name} · External PGP · {fingerprint}"),
         None => format!("{name} · Passkey · Caution Enclave-held key"),
     }
 }
@@ -577,7 +770,7 @@ fn select_participants_with_choice(
     } else {
         options.holders.iter().map(|h| &h.user).collect()
     };
-    let explicit: HashMap<_, _> = options
+    let mut explicit: HashMap<_, _> = options
         .holders
         .iter()
         .map(|h| Ok((h.user.resolve(members)?.user_id, h.webauthn)))
@@ -590,6 +783,12 @@ fn select_participants_with_choice(
     for member in &selected {
         if !seen.insert(member.user_id) {
             return Err(InitError::invalid("duplicate organization holder"));
+        }
+    }
+    if options.profile == Profile::HybridRequired {
+        // Never offer a passkey in the legacy interactive holder menu for V2.
+        for member in &selected {
+            explicit.entry(member.user_id).or_insert(false);
         }
     }
     let mut overrides = HashMap::new();
@@ -657,9 +856,15 @@ fn select_participants_with_choice(
                     );
                 }
             } else {
-                return Err(InitError::invalid(
-                    "multiple keys or approval methods: specify --pgp-key USER=KEY (registration UUID or full fingerprint), or explicitly select WebAuthn approval",
-                ));
+                let hint = match options.profile {
+                    Profile::HybridRequired => {
+                        "multiple keys: specify --pgp-key USER=KEY (registration UUID or full fingerprint)"
+                    }
+                    Profile::Classical => {
+                        "multiple keys or approval methods: specify --pgp-key USER=KEY (registration UUID or full fingerprint), or explicitly select WebAuthn approval"
+                    }
+                };
+                return Err(InitError::invalid(hint));
             }
         }
         if webauthn {
@@ -670,30 +875,39 @@ fn select_participants_with_choice(
                 user_id: *user_id,
                 key_source: "caution_backed_pgp",
                 pgp_key_id: None,
+                primary_fingerprint: None,
             });
         } else {
-            let key = member
-                .pgp_keys
-                .iter()
-                .find(|key| Some(key.id) == key_id)
-                .ok_or_else(|| {
-                    InitError::invalid("PGP key does not belong to the selected user")
-                })?;
+            let mut registrations = member.pgp_keys.iter().filter(|key| Some(key.id) == key_id);
+            let (Some(key), None) = (registrations.next(), registrations.next()) else {
+                return Err(InitError::invalid(
+                    "expected one registered PGP key for the selected user",
+                ));
+            };
+            let cert = Cert::from_bytes(&key.public_key)
+                .with_context(Ctx::new("invalid registered PGP certificate"))?;
+            let fingerprint = cert.fingerprint().to_hex();
+            if normalized_fingerprint(&key.fingerprint).as_ref() != Some(&fingerprint) {
+                return Err(InitError::invalid(
+                    "registered PGP fingerprint does not match the certificate's primary fingerprint",
+                ));
+            }
             certs.push(key.public_key.clone());
             participants.push(Participant {
                 user_id: *user_id,
                 key_source: "existing_pgp",
                 pgp_key_id: key_id,
+                primary_fingerprint: Some(fingerprint),
             });
         }
     }
     Ok((participants, certs))
 }
 
-async fn checked_response(
+async fn checked_response<T: serde::de::DeserializeOwned>(
     client: &ApiClient,
     response: reqwest::Response,
-) -> Result<serde_json::Value, InitError> {
+) -> Result<T, InitError> {
     if !response.status().is_success() {
         let status = response.status();
         let message = client.api_error_message(response).await;
@@ -771,6 +985,39 @@ fn save_policy_if_absent(
 }
 
 pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), InitError> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let environment = std::env::var("KEYMAKER_URL").ok();
+    run_inner(client, options, interactive, environment.as_deref()).await
+}
+
+struct HybridSelection {
+    keyring: Vec<Holder>,
+    scope: ApplicationScope,
+}
+
+impl HybridSelection {
+    fn check(&self, returned: &v2::GenerateQuorumResponse) -> Result<(), InitError> {
+        if returned.application_scope != self.scope
+            || returned.keyring != self.keyring
+            || returned.crypto_profile != v2::CRYPTO_PROFILE
+            || returned.derivation_profile != v2::DERIVATION_PROFILE
+            || returned.minimum_share_transport != v2::MINIMUM_SHARE_TRANSPORT
+        {
+            return Err(InitError::invalid(
+                "returned hybrid profile, scope or selected holder keys differ from selection",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn run_inner(
+    client: &ApiClient,
+    mut options: Options,
+    interactive: bool,
+    environment: Option<&str>,
+) -> Result<(), InitError> {
+    options.prepare()?;
     if !options.holders.is_empty() && (!options.from_org_users.is_empty() || options.caution_backed)
     {
         return Err(InitError::invalid(
@@ -782,14 +1029,12 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             "--from-org-users/--caution-backed are deprecated; use --holder USER=external-pgp or USER=webauthn",
         );
     }
-    let environment = std::env::var("KEYMAKER_URL").ok();
-    let endpoint = endpoint(options.keymaker_url.as_deref(), environment.as_deref())?;
+    let endpoint = endpoint(options.keymaker_url.as_deref(), environment)?;
     if endpoint.is_none() && options.no_upload {
         return Err(InitError::invalid(
             "--no-upload is only supported with a direct PGP-only Keymaker",
         ));
     }
-    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let config = if endpoint.is_none()
         || !options.from_org_users.is_empty()
         || !options.holders.is_empty()
@@ -819,19 +1064,37 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
     let (participants, registered) =
         select_participants(&options, &members, interactive, endpoint.is_some())?;
     validate_direct(endpoint.is_some(), &participants)?;
-    let local = if let Some(path) = &options.keyring {
-        public_certificates(
-            &fs::read_to_string(path).with_context(Ctx::new("unable to read local PGP keyring"))?,
-        )?
-    } else {
-        Vec::new()
+    let local = match options.hybrid_local.take() {
+        Some(local) => local,
+        None => options.local_certificates()?,
     };
-    let certificates: Vec<_> = local.iter().chain(&registered).cloned().collect();
-    let holder_warnings = unique_certificates(&certificates)?;
     let count = local.len() + participants.len();
-    let (threshold, _) =
+    if options.profile == Profile::HybridRequired {
+        check_v2_holder_count(count)?;
+    }
+    let certificates: Vec<_> = local.iter().chain(&registered).cloned().collect();
+    let (threshold, max) =
         crate::secrets::resolve_quorum_parameters(options.threshold, options.max, count)
             .with_context(Ctx::new("invalid quorum threshold or holder count"))?;
+    let (hybrid, holder_warnings) = match options.profile {
+        Profile::Classical => (None, unique_certificates(&certificates)?),
+        Profile::HybridRequired => {
+            if participants.iter().any(|p| p.key_source != "existing_pgp") {
+                return Err(InitError::invalid(
+                    "WebAuthn holders are unsupported with hybrid-required",
+                ));
+            }
+            let keyring =
+                select_hybrid_holders(&certificates, &options.classical_holders, threshold)?;
+            let scope = if endpoint.is_some() {
+                ApplicationScope::Standalone
+            } else {
+                organization_scope(client, &config.as_ref().expect("authenticated").session_id)
+                    .await?
+            };
+            (Some(HybridSelection { keyring, scope }), vec![])
+        }
+    };
     let mut labels = HashMap::new();
     for label in &options.labels {
         let (key, value) = label
@@ -881,29 +1144,70 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
     for warning in &holder_warnings {
         eprintln!("{warning}");
     }
+    if let Some(selection) = &hybrid {
+        let scope = match selection.scope {
+            ApplicationScope::Standalone => "standalone".to_owned(),
+            ApplicationScope::Organization { organization_id } => {
+                format!("organization {}", Uuid::from_bytes(organization_id))
+            }
+        };
+        eprintln!("Profile {} · {scope}", v2::CRYPTO_PROFILE);
+        for holder in &selection.keyring {
+            let kind = if matches!(holder, Holder::Hybrid { .. }) {
+                "Hybrid"
+            } else {
+                "Classical"
+            };
+            eprintln!(
+                "  {kind} storage subkey {}",
+                hex::encode(holder.encryption_key().fingerprint())
+            );
+        }
+        eprintln!(
+            "{}",
+            remaining_pq_shares(threshold, options.classical_holders.len())?
+        );
+    }
     if interactive
         && !prompt::confirm("Create this quorum? [y/N] ")
             .with_context(Ctx::new("unable to confirm quorum"))?
     {
         return Ok(());
     }
-    let (response, uploaded, stored_id) = if let Some(url) = endpoint {
-        let mut label = labels.clone();
-        if let Some(name) = &options.name {
-            label.entry("name".into()).or_insert_with(|| name.clone());
-        }
-        let request = GenerateQuorumRequest::V1(v1::GenerateQuorumRequest {
-            bundle_id: *Uuid::new_v4().as_bytes(),
-            label,
-            threshold,
-            max: count as u8,
-            keyring: certificates
-                .iter()
-                .cloned()
-                .map(|cert| Key::OpenPGP { cert })
-                .collect(),
-        });
+    let mut expected_labels = labels.clone();
+    if let Some(name) = &options.name {
+        expected_labels
+            .entry("name".into())
+            .or_insert_with(|| name.clone());
+    }
+    let (response, direct_id, stored_id) = if let Some(url) = endpoint {
+        let bundle_id = *Uuid::new_v4().as_bytes();
+        let request = match &hybrid {
+            Some(selection) => GenerateQuorumRequest::V2(v2::GenerateQuorumRequest {
+                bundle_id,
+                label: expected_labels.clone().into_iter().collect(),
+                threshold,
+                max,
+                keyring: selection.keyring.clone(),
+                application_scope: selection.scope.clone(),
+                crypto_profile: v2::CRYPTO_PROFILE.into(),
+                derivation_profile: v2::DERIVATION_PROFILE.into(),
+                minimum_share_transport: v2::MINIMUM_SHARE_TRANSPORT.into(),
+            }),
+            None => GenerateQuorumRequest::V1(v1::GenerateQuorumRequest {
+                bundle_id,
+                label: expected_labels.clone(),
+                threshold,
+                max,
+                keyring: certificates
+                    .iter()
+                    .cloned()
+                    .map(|cert| Key::OpenPGP { cert })
+                    .collect(),
+            }),
+        };
         let http = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -916,22 +1220,13 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             .with_context(Ctx::new(
                 "Keymaker request failed or timed out; generation was not retried",
             ))?;
-        let response: GenerateQuorumResponse =
-            serde_json::from_value(checked_response(client, response).await?)
-                .with_context(Ctx::new("invalid proofed Keymaker response"))?;
-        let expected = request.to_latest();
-        let returned = response.data.clone().to_latest();
-        if returned.bundle_id != expected.bundle_id
-            || returned.keyring != expected.keyring
-            || returned.label != expected.label
-        {
-            return Err(InitError::invalid(
-                "Keymaker response does not match the requested quorum",
-            ));
-        }
-        (response, false, None)
+        let response: GenerateQuorumResponse = checked_response(client, response).await?;
+        (response, Some(bundle_id), None)
     } else {
         let request = HostedRequest {
+            profile: hybrid.as_ref().map(|_| Profile::HybridRequired),
+            classical_holders: (!options.classical_holders.is_empty())
+                .then_some(&options.classical_holders),
             name: &options.name,
             threshold,
             participants: &participants,
@@ -943,7 +1238,19 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             keymaker_pcr_policy: serde_json::from_str(&policy_text)
                 .with_context(Ctx::new("invalid Keymaker PCR policy JSON"))?,
         };
-        let response = client
+        // Keep the normal token, passkey and QR signing paths, but never replay a
+        // generation POST (even on a 307/308 redirect or a protocol-level retry).
+        let http = ApiClient::http_builder(client.access_token())
+            .with_context(Ctx::new("configure hosted generation"))?
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .with_context(Ctx::new("create hosted generation client"))?;
+        let generation = ApiClient {
+            client: http,
+            ..client.clone()
+        };
+        let response = generation
             .signed_post(
                 &config.as_ref().expect("authenticated").session_id,
                 "/api/quorum-bundles/from-org-users",
@@ -953,25 +1260,27 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             .with_context(Ctx::new(
                 "unable to initialize hosted quorum; generation was not retried",
             ))?;
-        let stored = checked_response(client, response).await?;
-        let response = serde_json::from_value(stored.get("data").cloned().ok_or_else(|| {
-            InitError::invalid("Platform response is missing the proofed bundle")
-        })?)
-        .with_context(Ctx::new("invalid proofed Platform quorum response"))?;
-        let stored_id = stored
-            .get("id")
-            .and_then(|id| id.as_str())
-            .map(str::to_owned);
-        (response, true, stored_id)
+        let stored: HostedResponse = checked_response(client, response).await?;
+        (stored.data, None, stored.id)
     };
     let verified = (|| -> Result<_, InitError> {
-        let bundle = locksmith::bundle::load_response(response.clone(), &policy)
-            .with_context(Ctx::new("Keymaker proof verification failed"))?
-            .to_latest();
-        check_quorum_parameters(&bundle, threshold, count)?;
-        if bundle.keyring.len() != count {
+        let (loaded, _) = locksmith::bundle::load_verified_response(response.clone(), &policy)
+            .with_context(Ctx::new("Keymaker proof verification failed"))?;
+        match (&hybrid, &loaded) {
+            (None, LoadedBundle::V1(_)) => {}
+            (Some(selection), LoadedBundle::V2(data)) => selection.check(data.data())?,
+            _ => {
+                return Err(InitError::invalid(
+                    "returned quorum profile differs from request",
+                ));
+            }
+        }
+        check_quorum_parameters(&loaded, threshold, count)?;
+        let bundle = loaded.recovery();
+        if (direct_id.is_some() && loaded.bundle_id() != direct_id) || bundle.keyring.len() != count
+        {
             return Err(InitError::invalid(
-                "returned quorum holder count differs from selection",
+                "Keymaker response does not match the requested quorum",
             ));
         }
         let expected_pgp: Vec<_> = local.iter().chain(&registered).collect();
@@ -995,15 +1304,9 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             .iter()
             .map(|key| matches!(key, Key::WebAuthn { .. }))
             .collect();
-        let mut expected_labels = labels.clone();
-        if let Some(name) = &options.name {
-            expected_labels
-                .entry("name".into())
-                .or_insert_with(|| name.clone());
-        }
         if expected_pgp != actual_pgp
             || expected_kinds != actual_kinds
-            || bundle.label != expected_labels
+            || bundle.label != &expected_labels
         {
             return Err(InitError::invalid(
                 "returned quorum approval methods, certificates or labels differ from selection",
@@ -1014,9 +1317,10 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
         if bundle.shardfile.is_empty() {
             return Err(InitError::invalid("empty quorum shardfile"));
         }
-        Ok(bundle)
+        crate::quorum_trust::pin_verified(&client.base_url, &loaded)?;
+        Ok(loaded)
     })();
-    let bundle = verified.inspect_err(|_| {
+    let loaded = verified.inspect_err(|_| {
         if let Some(id) = &stored_id {
             output::status(format!(
                 "Platform stored bundle {id}, but this CLI rejected it; delete it in the dashboard before retrying."
@@ -1034,17 +1338,20 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
     if !output::is_tty_stdout() {
         output::data(&json).with_context(Ctx::new("unable to output bundle"))?;
     }
-    if !uploaded && !options.no_upload {
+    if let Some(bundle_id) = direct_id
+        && !options.no_upload
+    {
+        let bundle = loaded.recovery();
         let body = serde_json::json!({"data": response, "name": options.name, "labels": labels});
         let body_json = serde_json::to_vec(&body)
             .with_context(Ctx::new("unable to serialize bundle upload"))?;
         output::status(format!(
             "\nAuthorize Platform upload: bundle {}; {} of {} holders",
-            Uuid::from_bytes(bundle.bundle_id),
+            Uuid::from_bytes(bundle_id),
             bundle.threshold,
             bundle.max,
         ));
-        for key in &bundle.keyring {
+        for key in bundle.keyring {
             let Key::OpenPGP { cert } = key else {
                 continue;
             };
@@ -1067,7 +1374,7 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             .with_context(Ctx::new(
                 "bundle created; upload failed, do not regenerate it; retry with caution secret upload --bundle .caution/quorum-bundle.json",
             ))?;
-        checked_response(client, response).await.with_context(Ctx::new(
+        checked_response::<serde_json::Value>(client, response).await.with_context(Ctx::new(
             "bundle saved locally; check Platform before retrying caution secret upload --bundle .caution/quorum-bundle.json",
         ))?;
         output::status("Bundle uploaded to Platform.");
