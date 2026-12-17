@@ -362,7 +362,8 @@ pub enum EncryptEnvFileError {
     },
 
     #[error(
-        "Env file not found: {env_file}. Create it or select an existing file with --env-file <PATH> [{location}]"
+        "No environment file found at {}\n\nCreate a file there containing the secrets you want to encrypt,\nor specify an existing file:\n\n  caution secret encrypt --env-file /path/to/.env [{location}]",
+        crate::share_release::terminal_label(&.env_file.display().to_string())
     )]
     MissingEnvFile {
         env_file: PathBuf,
@@ -507,7 +508,7 @@ fn encrypt_env_file(
         Ok(()) => {}
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return Err(EncryptEnvFileError::MissingEnvFile {
-                env_file: env_file.to_path_buf(),
+                env_file: std::path::absolute(env_file).unwrap_or_else(|_| env_file.to_path_buf()),
                 location: std::panic::Location::caller(),
             });
         }
@@ -2891,7 +2892,11 @@ export MISSING_EQUALS\n",
             missing_env,
             EncryptEnvFileError::MissingEnvFile { .. }
         ));
-        assert!(missing_env.to_string().contains("--env-file <PATH>"));
+        assert!(
+            missing_env
+                .to_string()
+                .contains("caution secret encrypt --env-file /path/to/.env")
+        );
         assert!(missing_env.to_string().contains(&env.display().to_string()));
 
         std::fs::write(&env, "TOKEN=value\n").unwrap();

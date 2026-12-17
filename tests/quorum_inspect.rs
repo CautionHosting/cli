@@ -97,3 +97,37 @@ fn inspect_distinguishes_unreadable_policy_invalid_policy_and_rejected_proof() {
         assert!(stderr.contains("test-policy.json"), "{stderr}");
     }
 }
+
+#[test]
+fn encrypt_names_missing_environment_file_and_keeps_debug_details_verbose_only() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, file) in [
+        (&[][..], ".env"),
+        (
+            &["--env-file", "config/custom.env"][..],
+            "config/custom.env",
+        ),
+    ] {
+        let stderr = secret_error(dir.path(), "encrypt", args);
+        let path = dir.path().canonicalize().unwrap().join(file);
+        assert!(
+            stderr.contains(&format!(
+                "Error: No environment file found at {}",
+                path.display()
+            )),
+            "{stderr}"
+        );
+        assert!(stderr.contains("caution secret encrypt --env-file /path/to/.env"));
+        assert!(
+            !stderr.contains("Caused by:") && !stderr.contains(".rs:"),
+            "{stderr}"
+        );
+    }
+    let verbose = secret_error(dir.path(), "encrypt", &["--verbose"]);
+    assert!(
+        verbose.contains("command execution failed [src/lib.rs:"),
+        "{verbose}"
+    );
+    assert!(verbose.contains("Failed to encrypt env file [src/secrets.rs:"));
+    assert!(verbose.contains("No environment file found at"));
+}

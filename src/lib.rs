@@ -3952,9 +3952,24 @@ fn runs_without_platform(command: &Commands) -> bool {
 }
 
 pub async fn run() -> Result<(), RunError> {
-    use RunErrorCtx as Ctx;
+    run_cli(Cli::parse()).await
+}
 
+/// Run the binary with the parsed verbosity setting available for error reporting.
+pub async fn run_and_report() -> std::process::ExitCode {
     let cli = Cli::parse();
+    let verbose = cli.verbose;
+    match run_cli(cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            output::report_error(&error, verbose);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli(cli: Cli) -> Result<(), RunError> {
+    use RunErrorCtx as Ctx;
 
     output::verbose(cli.verbose, format!("API CLI v{}", env_notice::BUILD_ID));
     output::verbose(cli.verbose, format!("Gateway URL: {}", cli.url));
