@@ -4,7 +4,7 @@ Each holder contributes one share to the verified application. The application
 unlocks only after the required number of distinct holders succeeds. Use the same
 platform and intended application checkout used for setup.
 
-First verify the application and inspect a proofed V1 bundle:
+First verify the application and inspect the V1 or V2 bundle.
 
 ```sh
 caution verify
@@ -15,23 +15,42 @@ Review the source and build inputs and follow the verification prompts. For an
 app with multiple running deployments, use `caution verify -d <deployment-id>`
 from a checkout at that deployment's commit. See [app deployments](app-deployments.md).
 
-Each holder then runs one of these commands with their own credentials.
-For browser passkey approval, use the holder's own Caution login:
+Each holder releases a share with their own credentials. For a specific
+deployment, use the same `-d <deployment-id>` for verification and release.
+
+### OpenPGP holders
+
+For a V2 hybrid holder, supply a private keyring with the signing key and
+the hybrid encryption subkey selected in the bundle. Keep this file private.
 
 ```sh
-caution secret send-shard --holder alice
-# For phone or browser passkey approval:
-caution --qr secret send-shard --holder bob
-# For a specific deployment:
+caution secret send-shard -d <deployment-id> --keyring /path/holder.private.asc
+```
+
+If several holders match the keyring, add `--holder <username-or-fingerprint>`.
+V1 OpenPGP holders and V2 classical holders can also use a private keyring.
+For a supported smartcard, omit `--keyring`. In V2, only holders declared
+classical at quorum creation can use smartcards.
+
+```sh
 caution secret send-shard -d <deployment-id> --holder alice
 ```
 
-An external PGP holder can use a supported smartcard, or provide a private key
-file with `--keyring /path/holder.private.asc`. Keep that file private. Passkey
-holders approve using a credential captured in the bundle. Compare the CLI and
-browser approval details and codes before approving. Wait for the destination's
-acknowledgement, not just browser approval. If an approval is cancelled or
-expires, start a fresh attempt.
+### V1 passkey holders
+
+Use a credential captured in the bundle. For phone or browser approval, use
+your own Caution login and add `--qr`.
+
+```sh
+caution secret send-shard --holder bob
+caution --qr secret send-shard --holder bob
+```
+
+Compare the CLI and browser approval details and codes before approving. Wait
+for the destination's acknowledgement. If an approval is cancelled or expires,
+start a fresh attempt.
+
+### Service trust
 
 Hosted service trust can be established separately:
 
