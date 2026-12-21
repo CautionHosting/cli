@@ -10,14 +10,14 @@ use dterror::ResultExt;
 use keymaker_models::generate_quorum::GenerateQuorumResponse;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 const UPLOAD_FAILURE: &str = "upload outcome unknown; local bundle is unchanged; retry secret upload with the same bundle to check Platform before uploading";
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
     /// Saved proofed V1 bundle; the file is never rewritten.
-    #[arg(long, default_value = ".caution/quorum-bundle.json")]
+    #[arg(long, default_value = quorum_legacy::DEFAULT_BUNDLE)]
     bundle: PathBuf,
     /// Trusted Keymaker policy (otherwise environment, project policy, or saved Platform trust).
     #[arg(long)]
@@ -25,8 +25,7 @@ pub(crate) struct Options {
 }
 
 fn upload_body(client: &ApiClient, options: &Options) -> Result<Value, InitError> {
-    let text =
-        fs::read_to_string(&options.bundle).with_context(Ctx::new("read saved V1 bundle"))?;
+    let text = quorum_legacy::read_saved_bundle(&options.bundle, "upload")?;
     let response: GenerateQuorumResponse = serde_json::from_str(&text).with_context(Ctx::new(
         "expected proofed V1 bundle; use import-legacy --upload for raw V0",
     ))?;
@@ -131,6 +130,7 @@ async fn upload_verified(
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::fs;
 
     #[derive(Parser)]
     struct TestCli {
@@ -205,7 +205,10 @@ mod tests {
                 include_str!("../tests/fixtures/imported-v0.json"),
                 "expected proofed V1 bundle",
             ),
-            (missing_proof.as_str(), "unable to load quorum bundle"),
+            (
+                missing_proof.as_str(),
+                "unable to verify quorum bundle with Keymaker policy",
+            ),
         ] {
             fs::write(&path, text).unwrap();
             let error = run(

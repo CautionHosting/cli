@@ -567,7 +567,11 @@ fn bootstrap(
         Ok(retained) => return Ok(Some(retained)),
         Err(recovery) => recovery,
     };
-    let docker_mount = recovery.docker_mount()?;
+    // Linux first mounts the held descriptor; elsewhere only a verified host path works.
+    #[cfg(target_os = "linux")]
+    let first_source = recovery.descriptor_source();
+    #[cfg(not(target_os = "linux"))]
+    let first_source = recovery.named_source()?;
     output::status(
         "No registered environment exists. An organization owner must bootstrap delegated AWS access.",
     );
@@ -596,58 +600,77 @@ fn bootstrap(
         ));
     }
     // Pass credentials by environment name, not process-list-visible argument values.
-    let mut docker = Command::new("docker");
-    docker
-        .args([
-            "run",
-            "--rm",
-            "--env",
-            "AWS_ACCESS_KEY_ID",
-            "--env",
-            "AWS_SECRET_ACCESS_KEY",
-        ])
-        .env("AWS_ACCESS_KEY_ID", access_key)
-        .env("AWS_SECRET_ACCESS_KEY", secret_key)
-        .args([
-            "--env",
-            "BYOC_SCHEMA_VERSION=2",
-            "--env",
-            "OUTPUT_DIR=/out",
-            "--env",
-            "OUTPUT_FILE=/out/credentials.json",
-            "--env",
-            "ENVIRONMENT_STATE_DIR=/out/environment-state",
-        ])
-        .arg("--env")
-        .arg(format!("ORGANIZATION_ID={}", pending.organization_id))
-        .arg("--env")
-        .arg(format!("ENVIRONMENT_ID={}", pending.request.environment_id))
-        .arg("--env")
-        .arg(format!("AWS_REGION={}", pending.region))
-        .arg("--volume")
-        .arg(docker_mount);
-    #[cfg(unix)]
-    {
-        docker.arg("--user").arg(format!(
-            "{}:{}",
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw()
+    let run = |source: &str| {
+        let mut docker = Command::new("docker");
+        docker
+            .args([
+                "run",
+                "--rm",
+                "--env",
+                "AWS_ACCESS_KEY_ID",
+                "--env",
+                "AWS_SECRET_ACCESS_KEY",
+            ])
+            .env("AWS_ACCESS_KEY_ID", &access_key)
+            .env("AWS_SECRET_ACCESS_KEY", &secret_key)
+            .args([
+                "--env",
+                "BYOC_SCHEMA_VERSION=2",
+                "--env",
+                "OUTPUT_DIR=/out",
+                "--env",
+                "OUTPUT_FILE=/out/credentials.json",
+                "--env",
+                "ENVIRONMENT_STATE_DIR=/out/environment-state",
+            ])
+            .arg("--env")
+            .arg(format!("ORGANIZATION_ID={}", pending.organization_id))
+            .arg("--env")
+            .arg(format!("ENVIRONMENT_ID={}", pending.request.environment_id))
+            .arg("--env")
+            .arg(format!("AWS_REGION={}", pending.region))
+            .arg("--volume")
+            .arg(format!("{source}:/out"))
+            .arg("--user")
+            .arg(format!(
+                "{}:{}",
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw()
+            ));
+        if let Some(token) = &token {
+            docker
+                .args(["--env", "AWS_SESSION_TOKEN"])
+                .env("AWS_SESSION_TOKEN", token);
+        }
+        docker
+            .arg(BYOC_PROVISIONER_IMAGE)
+            .output()
+            .with_context(Ctx::operation("run environment bootstrap container"))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (result, named) = (run(&first_source)?, true);
+    // runc 1.5 refuses /proc/<pid>/fd bind sources before the image runs; only
+    // that exact refusal is retried, once, with the verified host path. After any
+    // other failure the image may have changed AWS, so it must not run again here.
+    #[cfg(target_os = "linux")]
+    let (result, named) = {
+        let first = run(&first_source)?;
+        if recovery::runtime_refused_source(&first, &first_source) {
+            (run(&recovery.named_source()?)?, true)
+        } else {
+            (first, false)
+        }
+    };
+    // A named mount must still identify the held recovery directory after the
+    // container returns.
+    if named {
+        recovery.verify_named_directory()?;
+    }
+    if result.status.code() == Some(125) {
+        return Err(refused(
+            "The environment bootstrap container failed with exit status 125. This is usually a Docker or container-runtime error, such as a rejected volume mount, but the bootstrap may have started. Private recovery files were retained. Retry the same command with the same environment ID",
         ));
     }
-    if let Some(token) = token {
-        docker
-            .args(["--env", "AWS_SESSION_TOKEN"])
-            .env("AWS_SESSION_TOKEN", token);
-    }
-    let result = docker
-        .arg(BYOC_PROVISIONER_IMAGE)
-        .output()
-        .with_context(Ctx::operation("run environment bootstrap container"))?;
-    // Docker Desktop cannot mount Linux /proc descriptors. Its portable named
-    // mount is accepted only through trusted ancestors and must still identify
-    // the held recovery directory after the container returns.
-    #[cfg(not(target_os = "linux"))]
-    recovery.verify_named_directory()?;
     // Neither stdout nor stderr is forwarded, including failure output. Older
     // images and SDK exceptions can print generated or bootstrap credentials.
     if !result.status.success() {

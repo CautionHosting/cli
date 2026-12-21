@@ -163,3 +163,59 @@ impl Drop for Spinner {
         }
     }
 }
+
+/// Remove only the trailing `[file.rs:line:column]` added by typed CLI errors.
+fn without_location(message: &str) -> &str {
+    if let Some((text, suffix)) = message.rsplit_once(" [")
+        && let Some(location) = suffix.strip_suffix(']')
+        && let Some((file, coordinates)) = location.rsplit_once(".rs:")
+        && !file.is_empty()
+        && !file.contains(['\n', ']'])
+        && let Some((line, column)) = coordinates.split_once(':')
+        && line.parse::<u32>().is_ok()
+        && column.parse::<u32>().is_ok()
+    {
+        return text;
+    }
+    message
+}
+
+pub(crate) fn report_error(failure: &crate::RunError, verbose: bool) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(failure);
+    let mut prefix = "\nError";
+    while let Some(cause) = current {
+        current = cause.source();
+        if !verbose
+            && current.is_some()
+            && (matches!(
+                cause.downcast_ref::<crate::RunError>(),
+                Some(crate::RunError::CommandDispatch { .. })
+            ) || cause.is::<crate::secrets::EncryptError>())
+        {
+            continue;
+        }
+        let message = cause.to_string();
+        let text = if verbose {
+            &message
+        } else {
+            without_location(&message)
+        };
+        error(format_args!("{prefix}: {text}"));
+        prefix = "Caused by";
+    }
+}
+
+#[test]
+fn error_locations_are_removed_without_truncating_user_context() {
+    assert_eq!(
+        without_location("failed [service] [src/lib.rs:55:2]"),
+        "failed [service]"
+    );
+    for message in [
+        "failed [service]",
+        "failed [a.rs:1:x]",
+        "failed [a.rs:1:2] later",
+    ] {
+        assert_eq!(without_location(message), message);
+    }
+}

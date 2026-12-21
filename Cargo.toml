@@ -3,7 +3,7 @@
 
 [package]
 name = "cli"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 
 [package.metadata.caution]
@@ -35,7 +35,7 @@ url = "2"
 
 # Internal dependencies
 # Public source revision reviewed alongside the platform submodule pin.
-enclave-builder = { git = "https://git.caution.co/public/enclave-builder.git", rev = "55042697933d1097ae38bc317dc509fbbf1cfc7b" }
+enclave-builder = { git = "https://git.caution.co/public/enclave-builder.git", rev = "dfed19e4ee342ec0d5234669310ac1e89411e353" }
 
 # CLI-specific dependencies
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -54,8 +54,8 @@ bootproof-sdk = { git = "https://git.caution.co/public/bootproof.git", rev = "25
 coset = { version = "0.3", features = ["std"] }
 
 # Locksmith (shard sending)
-locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "ab0d2160017dc22860ef0968aa7883cd2c509d11" }
-keymaker-models = { git = "https://git.caution.co/public/locksmith.git", rev = "ab0d2160017dc22860ef0968aa7883cd2c509d11" }
+locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "eb6423867bf8760efa5ec3fafb1d2bb4d71fa785" }
+keymaker-models = { git = "https://git.caution.co/public/locksmith.git", rev = "eb6423867bf8760efa5ec3fafb1d2bb4d71fa785" }
 sequoia-openpgp = { version = "1" }
 
 # Archive handling

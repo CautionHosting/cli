@@ -361,7 +361,10 @@ pub enum EncryptEnvFileError {
         location: Location,
     },
 
-    #[error("Missing env file: {env_file} [{location}]")]
+    #[error(
+        "No secrets file found at {}\n\nBy default, Caution looks for secrets in .env.\nYou can specify any file containing KEY=VALUE pairs:\n\n  caution secret encrypt --env-file /path/to/secrets [{location}]",
+        crate::share_release::terminal_label(&.env_file.display().to_string())
+    )]
     MissingEnvFile {
         env_file: PathBuf,
 
@@ -369,7 +372,9 @@ pub enum EncryptEnvFileError {
         location: Location,
     },
 
-    #[error("Missing quorum bundle: {bundle_file} [{location}]")]
+    #[error(
+        "Quorum bundle not found: {bundle_file}. Select an existing bundle with --bundle <PATH>, or create a new quorum with `caution secret init` [{location}]"
+    )]
     MissingBundleFile {
         bundle_file: PathBuf,
 
@@ -488,17 +493,36 @@ fn encrypt_env_file(
         }
     }
 
-    if !env_file.is_file() {
-        return Err(EncryptEnvFileError::MissingEnvFile {
-            env_file: env_file.to_path_buf(),
-            location: std::panic::Location::caller(),
-        });
+    fn require_regular_file(path: &Path) -> std::io::Result<()> {
+        if path.metadata()?.is_file() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ))
+        }
     }
-    if !bundle_file.is_file() {
-        return Err(EncryptEnvFileError::MissingBundleFile {
-            bundle_file: bundle_file.to_path_buf(),
-            location: std::panic::Location::caller(),
-        });
+
+    match require_regular_file(env_file) {
+        Ok(()) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(EncryptEnvFileError::MissingEnvFile {
+                env_file: std::path::absolute(env_file).unwrap_or_else(|_| env_file.to_path_buf()),
+                location: std::panic::Location::caller(),
+            });
+        }
+        Err(source) => return Err(source).with_context(Ctx::read_env_file(env_file)),
+    }
+    match require_regular_file(bundle_file) {
+        Ok(()) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(EncryptEnvFileError::MissingBundleFile {
+                bundle_file: bundle_file.to_path_buf(),
+                location: std::panic::Location::caller(),
+            });
+        }
+        Err(source) => return Err(source).with_context(Ctx::read_bundle_file(bundle_file)),
     }
 
     let env_text = fs::read_to_string(env_file).with_context(Ctx::read_env_file(env_file))?;
@@ -1508,7 +1532,7 @@ pub enum SendShardError {
     },
 
     #[error(
-        "No bundle found locally or on Caution. Create one with: caution secret new <keyring> [{location}]"
+        "No quorum bundle found locally or on Caution. Retrieve the saved bundle for this app, then retry with --bundle <PATH>. No share was sent [{location}]"
     )]
     NoBundleFound {
         #[location]
@@ -1560,8 +1584,8 @@ pub enum SendShardError {
     },
 
     #[error(
-        "No trusted hashes found{}. Run {} first to establish trusted PCR values [{location}]",
-        trust_location_note(.path), verify_command(.path)
+        "Destination trust file not found: {}. Complete {} from the intended app checkout before retrying. No share was sent [{location}]",
+        .path.display(), verify_command(.path)
     )]
     ReadTrustedHashes {
         #[context(borrow = Path)]
@@ -1574,7 +1598,19 @@ pub enum SendShardError {
         source: BoxError,
     },
 
-    #[error("Failed to parse {} [{location}]", .trust_path.display())]
+    #[error("Failed to read destination trust file {}. Check the path and file permissions. No share was sent [{location}]", .path.display())]
+    UnreadableTrustedHashes {
+        #[context(borrow = Path)]
+        path: PathBuf,
+
+        #[location]
+        location: Location,
+
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("Malformed destination trust file {}. Complete {} from the intended app checkout before retrying. No share was sent [{location}]", .trust_path.display(), verify_command(.trust_path))]
     ParseTrustedHashes {
         #[context(borrow = Path)]
         trust_path: PathBuf,
@@ -1586,17 +1622,22 @@ pub enum SendShardError {
         source: BoxError,
     },
 
-    #[error("missing pcr{pcr} [{location}]")]
+    #[error("Destination trust file {} is missing a string pcr{pcr} value. Complete {} from the intended app checkout before retrying. No share was sent [{location}]", .trust_path.display(), verify_command(.trust_path))]
     MissingPcr {
         pcr: u8,
+
+        trust_path: PathBuf,
 
         #[location]
         location: Location,
     },
 
-    #[error("invalid pcr{pcr} hex [{location}]")]
+    #[error("Destination trust file {} contains invalid pcr{pcr} hex. Complete {} from the intended app checkout before retrying. No share was sent [{location}]", .trust_path.display(), verify_command(.trust_path))]
     InvalidPcrHex {
         pcr: u8,
+
+        #[context(borrow = Path)]
+        trust_path: PathBuf,
 
         #[location]
         location: Location,
@@ -1617,7 +1658,9 @@ pub enum SendShardError {
         source: BoxError,
     },
 
-    #[error("Failed to parse bundle JSON [{location}]")]
+    #[error(
+        "Failed to parse or verify the quorum bundle, not the destination app. No share was sent [{location}]"
+    )]
     ParseBundle {
         #[location]
         location: Location,
@@ -1855,6 +1898,29 @@ fn connection_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
     }
 }
 
+/// What to tell the user about the transport that carried an accepted share. Only a receiver built
+/// before X-Wing gets a notice; the share still went through, over classical X25519.
+fn transport_notice(transport: locksmith::transport::Transport) -> Option<&'static str> {
+    use locksmith::transport::Transport;
+    match transport {
+        Transport::XWing => None,
+        Transport::LegacyX25519 => Some(
+            "warning: this receiver predates X-Wing; the share was sent over classical X25519. \
+             Redeploy the application to get post-quantum transport.",
+        ),
+    }
+}
+
+/// The `-v` line naming the transport of an accepted share, so a holder can confirm X-Wing instead
+/// of inferring it from a missing warning (an older CLI prints no warning either).
+fn transport_label(transport: locksmith::transport::Transport) -> String {
+    use locksmith::transport::{SUITE, Transport};
+    match transport {
+        Transport::XWing => format!("transport: X-Wing ({SUITE})"),
+        Transport::LegacyX25519 => "transport: legacy X25519".to_owned(),
+    }
+}
+
 fn share_acceptance_message(remaining: u8) -> String {
     match remaining {
         0 => "Quorum reconstructed successfully.".to_owned(),
@@ -1877,14 +1943,6 @@ fn verify_command(trust_path: &Path) -> String {
     match deployment_of_trust_path(trust_path) {
         Some(id) => format!("`caution verify -d {id}`"),
         None => "`caution verify`".to_string(),
-    }
-}
-
-/// Names the trust file in the `-d` message; the app-level text stays unchanged.
-fn trust_location_note(trust_path: &Path) -> String {
-    match deployment_of_trust_path(trust_path) {
-        Some(_) => format!(" at {}", trust_path.display()),
-        None => String::new(),
     }
 }
 
@@ -2133,8 +2191,15 @@ pub async fn send_shard(
 
     // Load trusted hashes from a prior `caution verify`
     let hashes_path = &target.trust_path;
-    let hashes_text =
-        fs::read_to_string(hashes_path).with_context(Ctx::read_trusted_hashes(hashes_path))?;
+    let hashes_text = match fs::read_to_string(hashes_path) {
+        Ok(text) => text,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(source).with_context(Ctx::read_trusted_hashes(hashes_path));
+        }
+        Err(source) => {
+            return Err(source).with_context(Ctx::unreadable_trusted_hashes(hashes_path));
+        }
+    };
     let hashes: serde_json::Value =
         serde_json::from_str(&hashes_text).with_context(Ctx::parse_trusted_hashes(hashes_path))?;
 
@@ -2146,10 +2211,11 @@ pub async fn send_shard(
                     .as_str()
                     .ok_or_else(|| SendShardError::MissingPcr {
                         pcr: 0,
+                        trust_path: hashes_path.to_path_buf(),
                         location: std::panic::Location::caller(),
                     })?,
             )
-            .with_context(Ctx::invalid_pcr_hex(0))?,
+            .with_context(Ctx::invalid_pcr_hex(0, hashes_path))?,
         ),
         (
             1u8,
@@ -2158,10 +2224,11 @@ pub async fn send_shard(
                     .as_str()
                     .ok_or_else(|| SendShardError::MissingPcr {
                         pcr: 1,
+                        trust_path: hashes_path.to_path_buf(),
                         location: std::panic::Location::caller(),
                     })?,
             )
-            .with_context(Ctx::invalid_pcr_hex(1))?,
+            .with_context(Ctx::invalid_pcr_hex(1, hashes_path))?,
         ),
         (
             2u8,
@@ -2170,10 +2237,11 @@ pub async fn send_shard(
                     .as_str()
                     .ok_or_else(|| SendShardError::MissingPcr {
                         pcr: 2,
+                        trust_path: hashes_path.to_path_buf(),
                         location: std::panic::Location::caller(),
                     })?,
             )
-            .with_context(Ctx::invalid_pcr_hex(2))?,
+            .with_context(Ctx::invalid_pcr_hex(2, hashes_path))?,
         ),
     ]);
 
@@ -2306,6 +2374,7 @@ pub async fn send_shard(
             generation_time,
         )
         .await
+        .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     } else {
         summary.print(None);
@@ -2318,9 +2387,10 @@ pub async fn send_shard(
             Some(holder),
         )
         .await
+        .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     };
-    let status = status.map_err(|source| {
+    let (status, transport) = status.map_err(|source| {
         if connection_closed(source.as_ref()) {
             SendShardError::ConnectionClosed {
                 location: std::panic::Location::caller(),
@@ -2338,6 +2408,10 @@ pub async fn send_shard(
     match status {
         locksmith::models::SendSignedEncryptedShardResponse::Accepted { remaining } => {
             output::success(share_acceptance_message(remaining));
+            output::verbose(client.verbose, transport_label(transport));
+            if let Some(notice) = transport_notice(transport) {
+                output::warning(notice);
+            }
         }
         locksmith::models::SendSignedEncryptedShardResponse::Rejected { reason } => {
             return Err(SendShardError::ShardRejected {
@@ -2548,19 +2622,65 @@ mod tests {
             super::SendShardError::ReadTrustedHashes {
                 path: path.into(),
                 location: std::panic::Location::caller(),
-                source: Box::new(std::io::Error::other("missing")),
+                source: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
             }
             .to_string()
         };
-        // Legacy text is unchanged.
         assert!(read(".caution/trusted_hashes.json").starts_with(
-            "No trusted hashes found. Run `caution verify` first to establish trusted PCR values ["
+            "Destination trust file not found: .caution/trusted_hashes.json. Complete `caution verify` from the intended app checkout before retrying. No share was sent ["
         ));
         let id = "2b7d4f6e-8a40-4c3e-9f1a-5d6c7b8a9e01";
         let message = read(&format!(".caution/deployments/{id}/trusted_hashes.json"));
         assert!(message.starts_with(&format!(
-            "No trusted hashes found at .caution/deployments/{id}/trusted_hashes.json. Run `caution verify -d {id}` first to establish trusted PCR values ["
+            "Destination trust file not found: .caution/deployments/{id}/trusted_hashes.json. Complete `caution verify -d {id}` from the intended app checkout before retrying. No share was sent ["
         )));
+    }
+
+    #[test]
+    fn malformed_trust_hints_name_the_path_and_matching_verify_command() {
+        use super::SendShardError;
+
+        for path in [
+            std::path::Path::new(".caution/trusted_hashes.json"),
+            std::path::Path::new(".caution/deployments/test-deployment/trusted_hashes.json"),
+        ] {
+            let errors = [
+                SendShardError::ParseTrustedHashes {
+                    trust_path: path.into(),
+                    location: std::panic::Location::caller(),
+                    source: Box::new(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+                },
+                SendShardError::MissingPcr {
+                    pcr: 1,
+                    trust_path: path.into(),
+                    location: std::panic::Location::caller(),
+                },
+                SendShardError::InvalidPcrHex {
+                    pcr: 2,
+                    trust_path: path.into(),
+                    location: std::panic::Location::caller(),
+                    source: Box::new(hex::decode("invalid").unwrap_err()),
+                },
+            ];
+            for error in errors {
+                let message = error.to_string();
+                assert!(message.contains(&path.display().to_string()), "{message}");
+                assert!(message.contains(&super::verify_command(path)), "{message}");
+                assert!(message.contains("No share was sent"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_failure_is_not_reported_as_destination_verification() {
+        let message = super::SendShardError::ParseBundle {
+            location: std::panic::Location::caller(),
+            source: Box::new(std::io::Error::other("bundle verification failed")),
+        }
+        .to_string();
+        assert!(message.contains("parse or verify the quorum bundle"));
+        assert!(message.contains("not the destination app"));
+        assert!(!message.contains("caution verify"));
     }
 
     #[tokio::test]
@@ -2639,7 +2759,7 @@ mod tests {
                 assert_eq!(&frame[..32], &Sha256::digest(&frame[32..])[..]);
                 let request: locksmith::models::GeneratePublicKeyRequest =
                     serde_json::from_slice(&frame[32..]).unwrap();
-                assert_eq!(hex::decode(request.nonce).unwrap().len(), 12);
+                assert_eq!(hex::decode(request.nonce).unwrap().len(), 32);
             })
             .await
             .unwrap();
@@ -2755,6 +2875,69 @@ export MISSING_EQUALS\n",
 
         assert!(encrypted.starts_with("-----BEGIN PGP MESSAGE-----"));
         assert!(encrypted.contains("-----END PGP MESSAGE-----"));
+    }
+
+    #[test]
+    fn encrypt_env_file_distinguishes_missing_and_unreadable_inputs() {
+        use super::EncryptEnvFileError;
+
+        let work = tempdir().unwrap();
+        let env = work.path().join("custom.env");
+        let bundle = work.path().join("custom-bundle.json");
+        let output = work.path().join("secrets");
+        let encrypt = || encrypt_env_file(&env, &bundle, &output, &[], false, None);
+
+        let missing_env = encrypt().unwrap_err();
+        assert!(matches!(
+            missing_env,
+            EncryptEnvFileError::MissingEnvFile { .. }
+        ));
+        assert!(
+            missing_env
+                .to_string()
+                .contains("caution secret encrypt --env-file /path/to/secrets")
+        );
+        assert!(missing_env.to_string().contains(&env.display().to_string()));
+
+        std::fs::write(&env, "TOKEN=value\n").unwrap();
+        let missing_bundle = encrypt().unwrap_err();
+        assert!(matches!(
+            missing_bundle,
+            EncryptEnvFileError::MissingBundleFile { .. }
+        ));
+        assert!(missing_bundle.to_string().contains("--bundle <PATH>"));
+        assert!(missing_bundle.to_string().contains("caution secret init"));
+        assert!(
+            missing_bundle
+                .to_string()
+                .contains(&bundle.display().to_string())
+        );
+
+        std::fs::create_dir(&bundle).unwrap();
+        assert!(matches!(
+            encrypt().unwrap_err(),
+            EncryptEnvFileError::ReadBundleFile { .. }
+        ));
+        std::fs::remove_dir(&bundle).unwrap();
+        std::fs::write(&bundle, [0xff]).unwrap();
+        assert!(matches!(
+            encrypt().unwrap_err(),
+            EncryptEnvFileError::ReadBundleFile { .. }
+        ));
+
+        std::fs::remove_file(&env).unwrap();
+        std::fs::create_dir(&env).unwrap();
+        assert!(matches!(
+            encrypt().unwrap_err(),
+            EncryptEnvFileError::ReadEnvFile { .. }
+        ));
+        std::fs::remove_dir(&env).unwrap();
+        std::fs::write(&env, [0xff]).unwrap();
+        assert!(matches!(
+            encrypt().unwrap_err(),
+            EncryptEnvFileError::ReadEnvFile { .. }
+        ));
+        assert!(!output.exists());
     }
 
     #[test]
