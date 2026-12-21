@@ -568,9 +568,15 @@ enum Commands {
         about = "Verify an application from local source, or discover and verify a hosted service."
     )]
     Verify {
-        /// Discover, reproduce and save trust for a hosted service on the selected Platform.
+        /// Review saved trust or independently verify a hosted service on the selected Platform.
         #[arg(long, value_enum, conflicts_with_all = ["attestation_url", "deployment", "from_local", "from_tarball", "app_source_url", "pcrs", "save_pcrs", "inspect_attestation"])]
         service: Option<service_trust::Service>,
+        /// Print only the saved Platform service policy as JSON, without contacting the service.
+        #[arg(long, requires = "service", conflicts_with_all = ["print_path", "no_cache"])]
+        print_policy: bool,
+        /// Print the absolute path of the saved Platform service trust file offline.
+        #[arg(long, requires = "service", conflicts_with = "no_cache")]
+        print_path: bool,
         #[arg(
             long,
             help = "Attestation endpoint URL (default: inferred from .caution/deployment)"
@@ -3968,12 +3974,38 @@ fn runs_without_platform(command: &Commands) -> bool {
 }
 
 pub async fn run() -> Result<(), RunError> {
-    use RunErrorCtx as Ctx;
+    run_cli(parse_cli()).await
+}
 
-    let mut cli = Cli::try_parse().unwrap_or_else(|mut error| {
+/// Run the binary with the parsed verbosity setting available for error reporting.
+pub fn run_and_report() -> std::pin::Pin<Box<dyn Future<Output = std::process::ExitCode>>> {
+    // Keep the full command tree out of the binary's Tokio main future layout.
+    // Inlining that layout can exceed rustc's default query depth on macOS.
+    Box::pin(report_cli_result())
+}
+
+/// Parse arguments, naming the replacement for any removed flag before exiting.
+fn parse_cli() -> Cli {
+    Cli::try_parse().unwrap_or_else(|mut error| {
         quorum_init::hint_removed_flags(&mut error);
         error.exit();
-    });
+    })
+}
+
+async fn report_cli_result() -> std::process::ExitCode {
+    let cli = parse_cli();
+    let verbose = cli.verbose;
+    match run_cli(cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            output::report_error(&error, verbose);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli(mut cli: Cli) -> Result<(), RunError> {
+    use RunErrorCtx as Ctx;
 
     output::verbose(cli.verbose, format!("API CLI v{}", env_notice::BUILD_ID));
     output::verbose(cli.verbose, format!("Gateway URL: {}", cli.url));
@@ -3987,6 +4019,24 @@ pub async fn run() -> Result<(), RunError> {
     } = &mut cli.command
     {
         options.prepare().with_context(Ctx::command_dispatch())?;
+    }
+
+    // Inspect saved trust without discovery, update checks, or creating config directories.
+    if let Commands::Verify {
+        service: Some(service),
+        print_policy,
+        print_path,
+        ..
+    } = &cli.command
+        && (*print_policy || *print_path)
+    {
+        let field = if *print_policy {
+            service_trust::SavedField::Policy
+        } else {
+            service_trust::SavedField::Path
+        };
+        return service_trust::print_saved(&cli.url, *service, field)
+            .with_context(Ctx::command_dispatch());
     }
 
     // Refuse before dependency checks or API client initialization can touch state.
@@ -4172,6 +4222,8 @@ pub async fn run() -> Result<(), RunError> {
         }
         Commands::Verify {
             service,
+            print_policy: _,
+            print_path: _,
             attestation_url,
             deployment,
             from_local,

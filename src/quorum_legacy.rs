@@ -2,7 +2,7 @@
 use crate::{
     ApiClient, output,
     quorum_init::{self, InitError, InitErrorCtx as Ctx},
-    share_release,
+    share_release::{self, terminal_label},
 };
 use dterror::ResultExt;
 use locksmith::{
@@ -12,10 +12,58 @@ use locksmith::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+pub(crate) const DEFAULT_BUNDLE: &str = ".caution/quorum-bundle.json";
+
+fn read_bundle(path: &Path, retry_hint: &str) -> Result<String, InitError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let absolute = std::path::absolute(path).ok();
+            let path = terminal_label(&absolute.as_deref().unwrap_or(path).display().to_string());
+            let message = if error.kind() != ErrorKind::NotFound {
+                format!("could not read quorum bundle at '{path}'")
+            } else {
+                format!("quorum bundle not found at '{path}'. {retry_hint}")
+            };
+            Err(error).with_context(Ctx::new(&message))
+        }
+    }
+}
+
+pub(crate) fn read_saved_bundle(path: &Path, command: &str) -> Result<String, InitError> {
+    read_bundle(
+        path,
+        &format!(
+            "Run from the project directory containing {DEFAULT_BUNDLE}, or specify a saved bundle: caution secret {command} --bundle /path/to/quorum-bundle.json"
+        ),
+    )
+}
+
+pub(crate) fn verification_policy(
+    client: Option<&ApiClient>,
+    explicit: Option<&Path>,
+) -> Result<(locksmith::bundle::KeymakerPcrPolicy, PathBuf), InitError> {
+    if let Some(client) = client {
+        let (text, path) = crate::service_trust::keymaker_policy_with_path(client, explicit)
+            .with_context(Ctx::new("resolve Keymaker policy for quorum bundle"))?;
+        Ok((quorum_init::parse_policy(&text)?, path))
+    } else {
+        let path = quorum_init::policy_path(explicit);
+        Ok((quorum_init::load_policy(&path)?, path))
+    }
+}
+
+pub(crate) fn bundle_proof_error(path: &Path) -> String {
+    let path = terminal_label(&path.display().to_string());
+    format!(
+        "unable to verify quorum bundle with Keymaker policy at '{path}'. Check that the bundle and its independently verified policy belong together"
+    )
+}
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
@@ -64,15 +112,9 @@ pub(crate) fn verify(
     let response = serde_json::from_str(text).with_context(Ctx::new(
         "expected proofed V1, V2 or ImportedV0; raw V0 requires secret import-legacy",
     ))?;
-    let policy = if let Some(client) = client {
-        let text = crate::service_trust::keymaker_policy(client, policy_path)
-            .with_context(Ctx::new("resolve saved Keymaker trust"))?;
-        quorum_init::parse_policy(&text)?
-    } else {
-        quorum_init::load_policy(&quorum_init::policy_path(policy_path))?
-    };
+    let (policy, path) = verification_policy(client, policy_path)?;
     locksmith::bundle::load_verified_response(response, &policy)
-        .with_context(Ctx::new("unable to load quorum bundle"))
+        .with_context(Ctx::new(&bundle_proof_error(&path)))
 }
 
 pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), InitError> {
@@ -82,8 +124,10 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
             "output already exists; choose another --output path",
         ));
     }
-    let text =
-        fs::read_to_string(&options.bundle).with_context(Ctx::new("read original V0 bundle"))?;
+    let text = read_bundle(
+        &options.bundle,
+        "Specify the original unversioned bundle: caution secret import-legacy --bundle /path/to/original-bundle.json",
+    )?;
     let candidates =
         legacy::import_candidates(&text).with_context(Ctx::new("invalid original V0 bundle"))?;
     let (holder, _) = share_release::select_holder(

@@ -4,6 +4,7 @@
 use crate::{
     ApiClient, output,
     quorum_init::{self, InitError, InitErrorCtx as Ctx},
+    quorum_legacy::{self, DEFAULT_BUNDLE},
     share_release::{self, HolderNames, terminal_label},
 };
 use dterror::ResultExt;
@@ -19,8 +20,8 @@ use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
-    /// Saved proofed V1, V2 or imported legacy quorum bundle to inspect.
-    #[arg(long, default_value = ".caution/quorum-bundle.json")]
+    /// Saved quorum bundle to inspect. Relative paths resolve from the current directory.
+    #[arg(long, default_value = DEFAULT_BUNDLE)]
     bundle: PathBuf,
     /// Trusted Keymaker policy (otherwise environment, project policy, or saved Platform trust).
     #[arg(long, conflicts_with = "unverified")]
@@ -342,8 +343,7 @@ fn summary(
 }
 
 pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), InitError> {
-    let text =
-        std::fs::read_to_string(&options.bundle).with_context(Ctx::new("read quorum bundle"))?;
+    let text = quorum_legacy::read_saved_bundle(&options.bundle, "inspect")?;
     if locksmith::legacy::is_imported_json(&text).with_context(Ctx::new("invalid bundle format"))? {
         let bundle = locksmith::legacy::ImportedV0::from_json(&text)
             .with_context(Ctx::new("invalid imported legacy bundle"))?;
