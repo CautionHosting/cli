@@ -103,7 +103,7 @@ pub fn shared_recipient_with_kdf(
             let signature = binding
                 .sign_subkey_binding(&mut signer, None, &recipient)
                 .unwrap();
-            let mut cert = cert
+            let (mut cert, _) = cert
                 .insert_packets([Packet::from(recipient), Packet::from(signature)])
                 .unwrap();
             if index == 0 && repeat_within_holder {
@@ -121,7 +121,7 @@ pub fn shared_recipient_with_kdf(
                     .unwrap()
                     .sign_subkey_binding(&mut signer, None, &variant)
                     .unwrap();
-                cert = cert
+                (cert, _) = cert
                     .insert_packets([Packet::from(variant), Packet::from(binding)])
                     .unwrap();
             }

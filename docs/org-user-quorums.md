@@ -11,14 +11,20 @@ quorum approval. The bundle captures the credentials available at creation.
 From an initialized app checkout, for example:
 
 ```sh
-caution secret init --holder alice=external-pgp --holder bob=webauthn \
+caution quorum init --holder alice=external-pgp --holder bob=webauthn \
   --threshold 2
 ```
 
-Use organization usernames or UUIDs for holder selection. `--pgp-key USER=KEY`
-selects a registered PGP key by registration UUID or full fingerprint when
-needed. Hosted creation can guide you through independently verifying service
-trust. An independently verified policy can instead be supplied with
+Use organization usernames or UUIDs for holder selection. Repeat `--holder`
+once per person. To update scripts that used `--from-org-users` or
+`--caution-backed`, specify `=external-pgp` or `=webauthn` for each holder as
+shown above. To use local public certificates instead, pass `--keyring holders.asc`.
+Run `caution quorum init --help` for complete examples.
+
+If an external-PGP holder has multiple registered keys, the CLI prompts you
+to choose one in a terminal. For scripts, specify `--pgp-key USER=KEY`, using the
+registration UUID or full fingerprint. Hosted creation can guide you through
+independently verifying service trust. You can instead supply a verified policy with
 `--keymaker-pcr-policy <path>`. Do not take trusted measurements from the service
 being verified.
 

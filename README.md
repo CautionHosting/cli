@@ -21,11 +21,11 @@ you need, [verify it before use](#release-verification-and-reproduction).
 
 Building and installing from this checkout requires Git, `make`, and Bash.
 The host build also requires Python 3, a current stable Rust toolchain
-(edition 2024), a C compiler, libclang, pkg-config, nettle, GMP, and OpenSSL
-development libraries.
-On Linux, install the libudev and PC/SC development libraries too. On macOS,
-install the Xcode Command Line Tools and the equivalent Homebrew or MacPorts
-development libraries. The dependency check prints platform-specific hints.
+(edition 2024), a C compiler, libclang, and pkg-config.
+On Linux, install the OpenSSL 3.5 or newer, libudev, and PC/SC development
+libraries. On macOS, install the Xcode Command Line Tools and Perl.
+Cargo builds a pinned, static OpenSSL on macOS. The dependency check prints
+platform-specific hints.
 
 The StageX build requires Docker with Buildx and targets Linux/x86_64.
 
@@ -384,7 +384,12 @@ Armored ciphertext cannot reveal its schema. `--byoc-environment` (or
 `--share-with`) explicitly opts encrypted imports into v2; without a v2 selector,
 encrypted imports retain the legacy v1 route. Registration accepts plain JSON
 or GPG-armored text and verifies the resulting environment ID, organization and
-region. It never uploads the owner's bootstrap AWS credentials. This does not
+region. The API refuses GnuPG's draft AEAD (OCB) messages. GnuPG 2.3 and later
+writes them when the recipient key advertises the AEAD feature, so the Platform
+import key must not advertise it. On builds with the FreePG patches, such as
+Debian's, `gpg --openpgp` also avoids them; on upstream GnuPG 2.4 and later it
+does not.
+Registration never uploads the owner's bootstrap AWS credentials. This does not
 migrate legacy infrastructure automatically. See [the handoff contract](docs/byoc-handoff.md).
 
 ### Account PGP Keys
@@ -409,7 +414,15 @@ it. Each file must contain exactly one public certificate and be no larger than
 
 ### Quorum initialization
 
-`caution secret init` creates a hosted v1 quorum; `new` remains an alias.
+`caution secret init` creates a hosted V1 quorum by default. The command also
+accepts `quorum` for `secret` and `new` for `init`. To request V2 on a service that
+supports it, use `caution quorum init --profile hybrid-required --keyring
+holders.asc --threshold 2`. Each hybrid holder needs one live algorithm-35
+storage subkey on a v4 certificate. Declare each classical or card holder with
+`--classical-holder <primary-fingerprint>`. Their count must stay below the
+threshold. V2 does not support passkey holders, and a V2 quorum has at most 64
+holders.
+
 Use `--keymaker-url` for direct PGP-only creation; `KEYMAKER_URL` also selects
 direct mode, so unset it for hosted creation. WebAuthn and mixed quorums
 use Platform mediation. Caution-backed holders need 1–64 registered credentials
@@ -419,9 +432,13 @@ verified under Dashboard → Authentication → Verify for quorum approval. See 
 For example, select two registered organization holders and require both:
 
 ```sh
-env -u KEYMAKER_URL caution secret init \
+env -u KEYMAKER_URL caution quorum init \
   --holder alice=external-pgp --holder bob=webauthn --threshold 2
 ```
+
+Repeat `--holder USER=METHOD` once per organization holder. Run
+`caution quorum init --help` for examples using registered passkeys, a public
+OpenPGP keyring, or the hybrid profile.
 
 Review the selected holders and independently verify Keymaker trust when prompted,
 or supply `--keymaker-pcr-policy <verified-policy-path>`. Never copy trusted
@@ -440,12 +457,15 @@ caution --qr secret upload --bundle /path/to/quorum-bundle.json \
   --keymaker-pcr-policy /path/to/verified-keymaker-policy.json
 ```
 
-Upload verifies the existing V1 proof before authentication and signs the existing
-artifact; it never contacts Keymaker or rewrites local files. It first checks the
-selected Platform for the same bundle ID and complete data, returning success
-without another upload if already present. Conflicting data is rejected. This
-check reconciles a previous uncertain upload; it does not prevent simultaneous
-uploads from racing. ImportedV0 continues to use `import-legacy --upload`.
+Upload verifies the V1 or V2 proof before authentication and leaves the input
+bundle unchanged. It checks the selected Platform for the same bundle ID and
+complete data. An identical bundle needs no further upload. Conflicting data
+stops the upload. Otherwise, the CLI signs the upload without contacting Keymaker.
+Concurrent uploads can still race. Use `import-legacy --upload` for ImportedV0.
+
+Upload and encryption both save a local pin for each verified bundle ID on first
+use with a Platform. If the hash changes, verify the replacement independently
+before running `caution quorum trust --replace .caution/quorum-bundle.json`.
 
 ### Encrypt Env Secrets
 
@@ -458,11 +478,16 @@ caution secret encrypt
 ```
 
 `secrets` remains an alias for `secret`. By default, `caution secret encrypt`
-reads `.env`, verifies the V1 bundle against trusted Keymaker policy, extracts the
-recipient public key from `.caution/quorum-bundle.json`, and writes one armored
-OpenPGP message per non-empty env value to `.caution/secrets/<KEY>.asc`. Env parsing
+reads `.env` and verifies the V1 or V2 bundle in `.caution/quorum-bundle.json`
+against the trusted Keymaker policy. V2 encrypts to the exact hybrid application
+subkey identified in the verified bundle. Each non-empty value produces one
+armored OpenPGP message in `.caution/secrets/<KEY>.asc`. Env parsing
 never executes shell commands or expands variables. Keep plaintext env files and
 private keyrings out of Git.
+
+If a parsed value starts or ends with whitespace, the CLI warns and names
+the variable. It encrypts the value unchanged. Locksmith trims leading and
+trailing whitespace when it exports the secret to the application.
 
 Encrypt only selected keys:
 
@@ -489,24 +514,34 @@ which discards those additional files. See the focused
 
 For an app on the deployments lifecycle, use a checkout at the intended
 deployment's commit. Each holder verifies and releases separately to that exact
-deployment before switching traffic:
+deployment before switching traffic. For a V2 hybrid holder, use a private
+OpenPGP keyring containing the holder's signing key and the hybrid encryption
+subkey selected in the bundle.
 
 ```sh
 caution verify -d <deployment>
-caution secret send-shard -d <deployment>
+caution secret send-shard -d <deployment> --keyring /path/holder.private.asc
 ```
 
-Use `--holder <username-or-fingerprint>` to select a holder, and `--qr` for browser
-passkey approval under that holder's own login. Compare the CLI and browser
-approval details and codes before approving, then wait for the destination's
-acknowledgement, not just browser approval. See [holder approval](docs/share-recovery.md).
+Use `--holder <username-or-fingerprint>` if the keyring matches several holders.
+For a smartcard, omit `--keyring`. In V2, only holders declared classical at
+quorum creation can use smartcards.
+
+V1 passkey holders can use `caution --qr secret send-shard -d <deployment>` for
+browser approval under their own login. Compare the CLI and browser approval
+details and codes before approving, then wait for the destination's
+acknowledgement. See [holder approval](docs/share-recovery.md).
 
 `send-shard -d` resolves the deployment's endpoint from the API on every run,
 checks its attestation against `.caution/deployments/<deployment>/trusted_hashes.json`
 (written by `verify -d`) and uses the quorum bundle recorded for its commit. An
 explicit `--bundle` must match that bundle; if none was recorded, `--bundle` is
-required. With several running deployments, bare `verify` and `send-shard` refuse
-and require `-d`. After the threshold of distinct holders is reached, use
+required. With several running deployments, both `verify` and `send-shard`
+require `-d`. Without `-d`, `--bundle` or a local bundle, `send-shard` downloads
+the organization's only bundle. If the organization has several bundles, specify
+`-d` or `--bundle` to choose one.
+
+After the threshold of distinct holders is reached, use
 `caution apps switch -d <deployment>` to move traffic, with passkey approval.
 Candidates remain running and can incur charges. An enclave-TLS candidate can
 report PCRs verified while application TLS is still pending; verify again after

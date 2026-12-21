@@ -18,22 +18,35 @@ impl VerificationHelper for Recipient {
         Ok(Vec::new())
     }
 
-    fn check(&mut self, _: MessageStructure) -> openpgp::Result<()> {
-        Ok(()) // The CLI encrypts unsigned literal data.
+    fn check(&mut self, structure: MessageStructure) -> openpgp::Result<()> {
+        use openpgp::parse::stream::MessageLayer;
+        let mut layers = structure.iter();
+        assert!(matches!(
+            layers.next(),
+            Some(MessageLayer::Encryption {
+                sym_algo: openpgp::types::SymmetricAlgorithm::AES256,
+                aead_algo: None,
+            })
+        ));
+        assert!(
+            layers.next().is_none(),
+            "no compression or signature layers"
+        );
+        Ok(())
     }
 }
 
 impl DecryptionHelper for Recipient {
-    fn decrypt<D>(
+    fn decrypt(
         &mut self,
         pkesks: &[openpgp::packet::PKESK],
         _: &[openpgp::packet::SKESK],
         algorithm: Option<openpgp::types::SymmetricAlgorithm>,
-        mut decrypt: D,
-    ) -> openpgp::Result<Option<openpgp::Fingerprint>>
-    where
-        D: FnMut(openpgp::types::SymmetricAlgorithm, &openpgp::crypto::SessionKey) -> bool,
-    {
+        decrypt: &mut dyn FnMut(
+            Option<openpgp::types::SymmetricAlgorithm>,
+            &openpgp::crypto::SessionKey,
+        ) -> bool,
+    ) -> openpgp::Result<Option<Cert>> {
         for pkesk in pkesks {
             if let Some((algorithm, key)) = pkesk.decrypt(&mut self.0, algorithm)
                 && decrypt(algorithm, &key)
@@ -109,4 +122,90 @@ QUOTED_EMPTY=''
     assert_eq!(encrypted_count, expected.len());
     assert!(!output.join("EMPTY.asc").exists());
     assert!(!output.join("QUOTED_EMPTY.asc").exists());
+}
+
+#[test]
+fn v2_secret_has_single_pkesk_for_application_key() {
+    use keymaker_models::v2::KeyIdentity;
+    use openpgp::{Packet, PacketPile, types::PublicKeyAlgorithm};
+    let cert = crate::tests::hybrid::hybrid_cert(1);
+    let subkey = cert
+        .keys()
+        .subkeys()
+        .find(|k| k.key().pk_algo() == PublicKeyAlgorithm::MLKEM768_X25519)
+        .unwrap();
+    let key = KeyIdentity::from_subkey(
+        &cert,
+        &subkey.key().fingerprint(),
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    let pair = subkey
+        .key()
+        .clone()
+        .parts_into_secret()
+        .unwrap()
+        .into_keypair()
+        .unwrap();
+    let recipient = super::Recipient::V2 {
+        cert: cert.clone(),
+        key: key.clone(),
+    };
+    let encrypted = super::encrypt_secret_value(&recipient, b"test").unwrap();
+    let mut packets = PacketPile::from_bytes(&encrypted).unwrap().into_children();
+    assert!(matches!(packets.next(), Some(Packet::PKESK(p)) if key.matches_pkesk(&p)));
+    assert!(matches!(packets.next(), Some(Packet::SEIP(p)) if p.version()==1));
+    assert!(packets.next().is_none());
+    let mut plaintext = Vec::new();
+    DecryptorBuilder::from_bytes(&encrypted)
+        .unwrap()
+        .with_policy(&StandardPolicy::new(), None, Recipient(pair))
+        .unwrap()
+        .read_to_end(&mut plaintext)
+        .unwrap();
+    assert_eq!(&plaintext, b"test");
+    let missing = super::Recipient::V2 {
+        cert: crate::tests::hybrid::hybrid_cert(0),
+        key,
+    };
+    assert!(super::encrypt_secret_value(&missing, b"test").is_err());
+}
+
+#[test]
+fn v1_selection_unchanged() {
+    use openpgp::{KeyHandle, Packet, PacketPile};
+    for storage in [true, false] {
+        let mut builder = CertBuilder::new()
+            .add_userid("V1")
+            .add_transport_encryption_subkey();
+        if storage {
+            builder = builder
+                .add_storage_encryption_subkey()
+                .add_storage_encryption_subkey();
+        }
+        let (cert, _) = builder.generate().unwrap();
+        let policy = StandardPolicy::new();
+        let expected: Vec<_> = cert
+            .keys()
+            .with_policy(&policy, None)
+            .filter(|k| {
+                if storage {
+                    k.for_storage_encryption()
+                } else {
+                    k.for_transport_encryption()
+                }
+            })
+            .map(|k| KeyHandle::from(k.key().keyid()))
+            .collect();
+        let encrypted = super::encrypt_secret_value(&super::Recipient::V1(cert), b"test").unwrap();
+        let mut packets = PacketPile::from_bytes(&encrypted).unwrap().into_children();
+        assert_eq!(expected.len(), if storage { 2 } else { 1 });
+        for key in expected {
+            assert!(
+                matches!(packets.next(),Some(Packet::PKESK(p)) if p.version()==3 && p.recipient()==Some(key))
+            );
+        }
+        assert!(matches!(packets.next(),Some(Packet::SEIP(p)) if p.version()==1));
+        assert!(packets.next().is_none());
+    }
 }

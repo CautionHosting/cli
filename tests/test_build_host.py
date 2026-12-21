@@ -27,15 +27,6 @@ with open(os.environ["TOOL_LOG"], "a") as log:
                                    "OPENSSL_NO_VENDOR", "CAUTION_CLI_GIT_SHA")}}) + "\n")
 if name == "uname":
     print(os.environ.get("FIXTURE_SYSTEM", "Darwin"))
-elif name == "brew":
-    if args[0] == "--prefix":
-        print(str(pathlib.Path(os.environ["FIXTURE_PREFIX"]) / args[1]))
-    elif "nettle@3" in args and os.environ.get("FIXTURE_UNVERSIONED_NETTLE"):
-        sys.exit(1)
-    elif os.environ.get("FIXTURE_NO_BREW_DEPS"):
-        sys.exit(1)
-elif name == "port":
-    print("fixture (active)")
 elif name == "pkg-config":
     sys.exit(int(os.environ.get("FIXTURE_PKG_FAIL", "0")))
 elif name == "llvm-config":
@@ -62,14 +53,14 @@ class HostBuildTests(unittest.TestCase):
         shutil.copyfile(ROOT / "utils/build_host.py", self.helper)
         self.bin = self.root / "fake tools"
         self.bin.mkdir()
-        for name in ("uname", "brew", "pkg-config", "cargo", "cc", "clang", "xcrun", "llvm-config"):
+        for name in ("uname", "pkg-config", "cargo", "cc", "clang", "xcrun", "llvm-config"):
             self.add_tool(name)
         self.libclang = self.root / "LLVM with spaces" / "lib"
         self.libclang.mkdir(parents=True)
         (self.libclang / "libclang.dylib").write_bytes(b"fixture, never loaded")
         self.log = self.root / "tools.jsonl"
         self.env = dict(os.environ, PATH=str(self.bin), HOME=str(self.root / "fake home"),
-                        TOOL_LOG=str(self.log), FIXTURE_PREFIX=str(self.root / "Homebrew with spaces"),
+                        TOOL_LOG=str(self.log),
                         FIXTURE_LIBCLANG=str(self.libclang), LIBCLANG_PATH=str(self.libclang),
                         CARGO_TARGET_DIR=str(self.repo / "target with spaces"),
                         OUT_DIR=str(self.repo / "output with spaces"), CARGO="cargo", FEATURES="",
@@ -97,20 +88,15 @@ class HostBuildTests(unittest.TestCase):
             return []
         return [call for call in map(json.loads, self.log.read_text().splitlines()) if call["tool"] == name]
 
-    def test_homebrew_keg_only_nettle_and_openssl_detection_preserves_paths(self):
-        self.command(PKG_CONFIG_PATH="/custom path/pkgconfig", FEATURES="fixture-feature")
+    def test_macos_vendors_openssl_and_preserves_paths(self):
+        self.command(PKG_CONFIG_PATH="/custom path/pkgconfig", FEATURES="fixture-feature",
+                     OPENSSL_NO_VENDOR="1", FIXTURE_PKG_FAIL="1")
         cargo = self.calls("cargo")[0]
-        prefix = self.env["FIXTURE_PREFIX"]
-        expected = ":".join(prefix + "/" + package + "/lib/pkgconfig"
-                            for package in ("gmp", "nettle@3", "openssl@3")) + ":/custom path/pkgconfig"
-        self.assertEqual(cargo["env"]["PKG_CONFIG_PATH"], expected)
-        self.assertEqual(cargo["env"]["OPENSSL_DIR"], prefix + "/openssl@3")
-        self.assertEqual(cargo["env"]["OPENSSL_NO_VENDOR"], "1")
+        self.assertEqual(cargo["env"]["PKG_CONFIG_PATH"], "/custom path/pkgconfig")
+        self.assertIsNone(cargo["env"]["OPENSSL_DIR"])
+        self.assertIsNone(cargo["env"]["OPENSSL_NO_VENDOR"])
+        self.assertFalse(self.calls("pkg-config"))
         self.assertEqual(cargo["env"]["LIBCLANG_PATH"], str(self.libclang))
-        brew_calls = [call["args"] for call in self.calls("brew")]
-        self.assertIn(["list", "--versions", "nettle@3"], brew_calls)
-        self.assertNotIn(["list", "--versions", "nettle"], brew_calls)
-        self.assertNotIn(["--prefix", "nettle"], brew_calls)
         self.assertIn("--locked", cargo["args"])
         self.assertEqual(cargo["args"][-2:], ["--features", "fixture-feature"])
         binary = Path(self.env["OUT_DIR"]) / "caution-linux-x86_64"
@@ -121,24 +107,11 @@ class HostBuildTests(unittest.TestCase):
         self.command(OPENSSL_DIR="/my OpenSSL")
         self.assertEqual(self.calls("cargo")[0]["env"]["OPENSSL_DIR"], "/my OpenSSL")
 
-    def test_unversioned_homebrew_nettle_fallback(self):
-        self.command(FIXTURE_UNVERSIONED_NETTLE="1")
-        path = self.calls("cargo")[0]["env"]["PKG_CONFIG_PATH"]
-        self.assertIn("/nettle/lib/pkgconfig", path)
-        self.assertNotIn("nettle@3", path)
-
-    def test_macports_detection(self):
-        (self.bin / "brew").unlink()
-        self.add_tool("port")
-        self.command()
-        self.assertEqual(self.calls("cargo")[0]["env"]["OPENSSL_DIR"], "/opt/local")
-        self.assertEqual(self.calls("cargo")[0]["env"]["PKG_CONFIG_PATH"], "/opt/local/lib/pkgconfig")
-
     def test_missing_pkg_config_has_actionable_macos_hints_without_cargo(self):
         (self.bin / "pkg-config").unlink()
         result = self.command(False)
         self.assertIn("Missing pkg-config", result.stderr)
-        self.assertIn("brew install llvm pkgconf nettle@3 gmp openssl@3", result.stderr)
+        self.assertIn("brew install llvm pkgconf", result.stderr)
         self.assertIn("sudo port install", result.stderr)
         self.assertFalse(self.calls("cargo"))
 
@@ -163,7 +136,9 @@ class HostBuildTests(unittest.TestCase):
         (self.bin / "cc").unlink()
         self.command(FIXTURE_SYSTEM="Linux")
         self.assertEqual(self.calls("cargo")[0]["env"]["CC"], "clang")
-        self.assertIn("libpcsclite", self.calls("pkg-config")[0]["args"])
+        self.assertEqual(self.calls("cargo")[0]["env"]["OPENSSL_NO_VENDOR"], "1")
+        self.assertEqual(self.calls("pkg-config")[0]["args"],
+                         ["--exists", "openssl", "libudev", "libpcsclite"])
 
     def test_cargo_failure_publishes_no_output(self):
         self.command(False, FIXTURE_CARGO_FAIL="1")

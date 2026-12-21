@@ -1000,11 +1000,13 @@ pub(crate) enum MeasuredBuildCacheKeyError {
 ///
 /// Git identity alone is insufficient because local builds may consume an
 /// uncommitted `caution.hcl`. The generated, measured `run.sh` depends on this
-/// configuration and, for E2E builds, the effective STEVE commit.
+/// configuration and, for E2E builds, the effective STEVE commit. Vault builds
+/// also depend on the Locksmith runtime included in the image.
 pub(crate) fn measured_build_cache_key(
     source_key: &str,
     cfg: &caution_config::ConfigurationFile,
     steve_commit: Option<&str>,
+    manifest_locksmith_commit: Option<&str>,
 ) -> Result<String, MeasuredBuildCacheKeyError> {
     use MeasuredBuildCacheKeyErrorCtx as Ctx;
 
@@ -1014,6 +1016,12 @@ pub(crate) fn measured_build_cache_key(
     if let Some(steve_commit) = steve_commit {
         hasher.update(b"|steve|");
         hasher.update(steve_commit.as_bytes());
+    }
+    // A manifest pin is already hashed into source_key. Only the builder's
+    // fallback resolution can change independently of that key.
+    if cfg.has_vault_env() && manifest_locksmith_commit.is_none() {
+        hasher.update(b"|locksmith|");
+        hasher.update(enclave_builder::build::resolve_locksmith_commit().as_bytes());
     }
     let config_hash = hex::encode(hasher.finalize());
     Ok(format!("{}-config-{}", source_key, config_hash))
@@ -1167,7 +1175,7 @@ pub(crate) async fn build_local(client: &ApiClient, no_cache: bool) -> Result<()
     let e2e_mode_value = e2e_mode.map(|mode| mode.as_str()).unwrap_or("disabled");
     let steve_commit = e2e.then(enclave_builder::build::resolve_steve_commit);
     let measured_cache_key =
-        measured_build_cache_key(&source_cache_key, &cfg, steve_commit.as_deref())
+        measured_build_cache_key(&source_cache_key, &cfg, steve_commit.as_deref(), None)
             .with_context(Ctx::cache_key())?;
     let cache_key = framework_cache_key(&measured_cache_key, &framework_commit);
 
@@ -1691,8 +1699,16 @@ async fn build_and_get_pcrs(
                     .cloned()
                     .unwrap_or_else(enclave_builder::build::resolve_steve_commit)
             });
-            measured_build_cache_key(&source_cache_key, cfg, steve_commit.as_deref())
-                .with_context(Ctx::measured_build_cache_key())?
+            let manifest_locksmith_commit = external_manifest
+                .as_ref()
+                .and_then(|manifest| manifest.locksmith_commit.as_deref());
+            measured_build_cache_key(
+                &source_cache_key,
+                cfg,
+                steve_commit.as_deref(),
+                manifest_locksmith_commit,
+            )
+            .with_context(Ctx::measured_build_cache_key())?
         }
         // Manifest reproductions already hash the full manifest, including
         // steve_commit, into source_cache_key.
@@ -4708,6 +4724,65 @@ mod tests {
     use super::*;
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn local_cache_keys_bind_locksmith_only_for_vault() {
+        // Exercise the builder's real environment override in isolated processes.
+        // Other tests may resolve the same variable concurrently.
+        const PROBE: &str = "CAUTION_TEST_CACHE_KEYS";
+        if std::env::var_os(PROBE).is_some() {
+            let hcl = r#"
+enclave "main" {
+  unit "default" {
+    command = "/app"
+    env {
+      API_KEY = env::vault("API_KEY")
+    }
+  }
+}
+"#;
+            let vault = caution_config::ConfigurationFile::from_str(hcl).unwrap();
+            let plain = caution_config::ConfigurationFile::from_str(
+                &hcl.replace(r#"env::vault("API_KEY")"#, r#""plain""#),
+            )
+            .unwrap();
+            let keys = [
+                measured_build_cache_key("source", &vault, Some("steve"), None).unwrap(),
+                measured_build_cache_key("source", &plain, Some("steve"), None).unwrap(),
+                measured_build_cache_key("manifest", &vault, None, Some(COMMIT)).unwrap(),
+            ];
+            println!("keys={}", serde_json::to_string(&keys).unwrap());
+            return;
+        }
+        let keys = |commit: &str| -> [String; 3] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "verify::tests::local_cache_keys_bind_locksmith_only_for_vault",
+                    "--nocapture",
+                ])
+                .env("LOCKSMITH_COMMIT", commit)
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let encoded = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("keys="))
+                .unwrap();
+            serde_json::from_str(encoded).unwrap()
+        };
+        let a = keys(&"a".repeat(40));
+        let b = keys(&"b".repeat(40));
+        assert_ne!(a[0], b[0]);
+        assert_eq!(a[1], b[1]);
+        assert_eq!(a[2], b[2]);
+    }
 
     #[test]
     fn app_source_ref_rejects_option_shaped_values() {

@@ -9,7 +9,8 @@
     reason = "generated {Error}Ctx mirrors trip redundant_field_names"
 )]
 
-use locksmith::bundle::RecoverySource;
+use keymaker_models::v2::KeyIdentity;
+use locksmith::bundle::{LoadedBundle, RecoverySource};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -23,7 +24,7 @@ use openpgp::cert::{CertParser, prelude::CertBuilder};
 use openpgp::parse::Parse;
 use openpgp::policy::StandardPolicy as OpenPgpPolicy;
 use openpgp::serialize::Serialize as _;
-use openpgp::serialize::stream::{Armorer, Encryptor2, LiteralWriter, Message};
+use openpgp::serialize::stream::{Armorer, Encryptor, LiteralWriter, Message};
 use sequoia_openpgp as openpgp;
 
 use crate::{ApiClient, output};
@@ -103,34 +104,32 @@ fn parse_env_assignments(content: &str) -> Vec<EnvAssignment> {
     assignments
 }
 
-#[derive(Debug, thiserror::Error, CtxError)]
-pub enum ParseQuorumBundlePublicKeyError {
-    #[error("Failed to verify proofed quorum bundle [{location}]")]
-    ParseJson {
-        #[location]
-        location: Location,
-
-        #[source]
-        source: BoxError,
+enum Recipient {
+    V1(openpgp::Cert),
+    V2 {
+        cert: openpgp::Cert,
+        key: KeyIdentity,
     },
+    ImportedV0(openpgp::Cert),
 }
 
-fn parse_quorum_bundle_public_key(
-    bundle_text: &str,
-    allow_legacy: bool,
-    client: Option<&ApiClient>,
-) -> Result<(String, bool), ParseQuorumBundlePublicKeyError> {
-    use ParseQuorumBundlePublicKeyErrorCtx as Ctx;
-
-    let (bundle, _) = crate::quorum_legacy::load(bundle_text, allow_legacy, None, client)
-        .with_context(Ctx::parse_json())?;
-    if bundle.recovery().legacy {
-        output::status("Legacy V0 — no Keymaker generation proof (--allow-legacy accepted)");
+impl Recipient {
+    fn from_bundle(bundle: &LoadedBundle) -> Result<Self, LoadRecipientCertError> {
+        let cert = load_recipient_cert(bundle.recovery().public_key)?;
+        Ok(match bundle {
+            LoadedBundle::V1(_) => Self::V1(cert),
+            LoadedBundle::V2(v2) => Self::V2 {
+                cert,
+                key: v2.data().application_key.clone(),
+            },
+            LoadedBundle::ImportedV0(_) => {
+                output::status(
+                    "Legacy V0 — no Keymaker generation proof (--allow-legacy accepted)",
+                );
+                Self::ImportedV0(cert)
+            }
+        })
     }
-    Ok((
-        bundle.recovery().public_key.to_owned(),
-        bundle.recovery().legacy,
-    ))
 }
 
 #[derive(Debug, thiserror::Error, CtxError)]
@@ -214,14 +213,11 @@ pub enum EncryptSecretValueError {
     },
 }
 
-fn encrypt_secret_value(
-    recipient: &openpgp::Cert,
-    plaintext: &str,
+fn legacy_recipients<'a>(
+    recipient: &'a openpgp::Cert,
+    policy: &'a OpenPgpPolicy<'_>,
     legacy: bool,
-) -> Result<String, EncryptSecretValueError> {
-    use EncryptSecretValueErrorCtx as Ctx;
-
-    let policy = &OpenPgpPolicy::new();
+) -> Result<Vec<openpgp::serialize::stream::Recipient<'a>>, EncryptSecretValueError> {
     if legacy
         && matches!(
             recipient.revocation_status(policy, None),
@@ -253,10 +249,65 @@ fn encrypt_secret_value(
         });
     }
 
+    Ok(recipients
+        .into_iter()
+        .map(|recipient| named_recipient(recipient.key()))
+        .collect())
+}
+
+// Sequoia 2 otherwise negotiates SEIPDv2 from the certificate's advertised
+// features. Both the V1 wire format and the hybrid profile use named v3 PKESKs.
+fn named_recipient(
+    key: &openpgp::packet::Key<
+        openpgp::packet::key::PublicParts,
+        openpgp::packet::key::UnspecifiedRole,
+    >,
+) -> openpgp::serialize::stream::Recipient<'_> {
+    openpgp::serialize::stream::Recipient::new(
+        openpgp::types::Features::empty().set_seipdv1(),
+        openpgp::KeyHandle::from(key.keyid()),
+        key,
+    )
+}
+
+fn encrypt_secret_value(
+    recipient: &Recipient,
+    plaintext: &[u8],
+) -> Result<String, EncryptSecretValueError> {
+    use EncryptSecretValueErrorCtx as Ctx;
+
+    let policy = OpenPgpPolicy::new();
+    let recipients = match recipient {
+        Recipient::V1(cert) => legacy_recipients(cert, &policy, false)?,
+        Recipient::ImportedV0(cert) => legacy_recipients(cert, &policy, true)?,
+        Recipient::V2 { cert, key } => {
+            // The proof uses generation time. A new secret also requires a live
+            // recipient now, with exactly the proof-bound algorithm and packet.
+            let fp = openpgp::Fingerprint::V4(*key.fingerprint());
+            let invalid = || EncryptSecretValueError::NoEncryptionKey {
+                location: std::panic::Location::caller(),
+            };
+            if key.algorithm() != 35
+                || KeyIdentity::from_subkey(cert, &fp, std::time::SystemTime::now())
+                    .ok()
+                    .as_ref()
+                    != Some(key)
+            {
+                return Err(invalid());
+            }
+            let subkey = cert
+                .keys()
+                .subkeys()
+                .find(|k| k.key().fingerprint() == fp)
+                .ok_or_else(invalid)?;
+            vec![named_recipient(subkey.key().role_as_unspecified())]
+        }
+    };
     let mut ciphertext = Vec::new();
     let message = Message::new(&mut ciphertext);
     let message = Armorer::new(message).build().with_context(Ctx::armor())?;
-    let message = Encryptor2::for_recipients(message, recipients)
+    let message = Encryptor::for_recipients(message, recipients)
+        .symmetric_algo(openpgp::types::SymmetricAlgorithm::AES256)
         .build()
         .with_context(Ctx::encryptor())?;
     let mut message = LiteralWriter::new(message)
@@ -264,7 +315,7 @@ fn encrypt_secret_value(
         .with_context(Ctx::literal_writer())?;
 
     message
-        .write_all(plaintext.as_bytes())
+        .write_all(plaintext)
         .with_context(Ctx::write_plaintext())?;
     message.finalize().with_context(Ctx::finalize())?;
 
@@ -552,9 +603,9 @@ fn encrypt_env_file(
 
     let bundle_text =
         fs::read_to_string(bundle_file).with_context(Ctx::read_bundle_file(bundle_file))?;
-    let (public_key, legacy) = parse_quorum_bundle_public_key(&bundle_text, allow_legacy, client)
+    let (bundle, _) = crate::quorum_legacy::load(&bundle_text, allow_legacy, None, client)
         .with_context(Ctx::parse_bundle(bundle_file))?;
-    let recipient = load_recipient_cert(&public_key).with_context(Ctx::load_recipient())?;
+    let recipient = Recipient::from_bundle(&bundle).with_context(Ctx::load_recipient())?;
 
     fs::create_dir_all(secrets_dir).with_context(Ctx::create_secrets_dir(secrets_dir))?;
 
@@ -569,7 +620,14 @@ fn encrypt_env_file(
             continue;
         }
 
-        let encrypted = encrypt_secret_value(&recipient, &assignment.value, legacy)
+        if assignment.value.trim() != assignment.value {
+            output::warning(format!(
+                "Warning: leading or trailing whitespace in {} will be trimmed by Locksmith on export.",
+                assignment.key
+            ));
+        }
+
+        let encrypted = encrypt_secret_value(&recipient, assignment.value.as_bytes())
             .with_context(Ctx::encrypt_value(&assignment.key))?;
         let output = secrets_dir.join(format!("{}.asc", assignment.key));
         write_secret_file_atomically(&output, &encrypted)
@@ -1539,6 +1597,12 @@ pub enum SendShardError {
         location: Location,
     },
 
+    #[error("Your organization has multiple bundles. Please specify -d or --bundle [{location}]")]
+    MultipleBundles {
+        #[location]
+        location: Location,
+    },
+
     #[error("Bundle has no data field [{location}]")]
     MissingBundleData {
         #[location]
@@ -1547,15 +1611,6 @@ pub enum SendShardError {
 
     #[error("Failed to create .caution/secrets/ [{location}]")]
     CreateSecretsDir {
-        #[location]
-        location: Location,
-
-        #[source]
-        source: BoxError,
-    },
-
-    #[error("Failed to serialize fetched bundle [{location}]")]
-    SerializeBundle {
         #[location]
         location: Location,
 
@@ -1678,6 +1733,17 @@ pub enum SendShardError {
     },
 
     #[error(
+        "Could not obtain destination attestation from {address}. Destination may still be starting. No share was sent. Wait a few seconds and retry. [{location}]"
+    )]
+    DestinationUnavailable {
+        address: std::net::SocketAddr,
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error(
         "Could not obtain destination attestation from {address}. No share was sent; check that the app is awaiting quorum shares and port 49504 is reachable (30-second connection/response timeout) [{location}]"
     )]
     DestinationAttestation {
@@ -1793,23 +1859,41 @@ pub enum SendShardError {
 /// The canonical bundle hash the API records for deployments
 /// (`cryptographic_bundles::canonical_hash`).
 pub(crate) fn bundle_text_hash(text: &str) -> Option<String> {
-    use keymaker_models::generate_quorum::{GenerateQuorumResponse, deterministic_bundle_hash};
+    use keymaker_models::generate_quorum::GenerateQuorumResponse;
     let data: serde_json::Value = serde_json::from_str(text).ok()?;
     if data.get("format").is_some() {
         let bundle: locksmith::legacy::ImportedV0 = serde_json::from_value(data).ok()?;
         return bundle.content_hash().ok();
     }
-    let response: GenerateQuorumResponse = serde_json::from_value(data).ok()?;
-    deterministic_bundle_hash(&response.data)
-        .ok()
-        .map(hex::encode)
+    let response: GenerateQuorumResponse = serde_json::from_str(text).ok()?;
+    unverified_content_hash(&response.data)
+}
+
+// For display and deployment selection only. This does not establish trust.
+pub(crate) fn unverified_content_hash(
+    bundle: &keymaker_models::generate_quorum::GenerateQuorumBundle,
+) -> Option<String> {
+    use keymaker_models::generate_quorum::{
+        GenerateQuorumBundle, deterministic_bundle_hash, deterministic_bundle_hash_v2,
+    };
+    match bundle {
+        GenerateQuorumBundle::V1(_) => deterministic_bundle_hash(bundle).ok().map(hex::encode),
+        GenerateQuorumBundle::V2(v2) => Some(hex::encode(deterministic_bundle_hash_v2(v2))),
+    }
+}
+
+// Keep duplicate fields intact until the selected envelope reaches its strict loader.
+#[derive(serde::Deserialize)]
+pub(crate) struct OrganizationBundle {
+    bundle_hash: Option<String>,
+    data: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReleaseBundle {
     Explicit,
     Local,
-    Org(serde_json::Value),
+    Org(String),
 }
 
 // No `#[source]` variant, so no `CtxError`: built directly, like `FetchDeploymentError::InvalidId`.
@@ -1821,6 +1905,13 @@ pub(crate) enum BundleSelection {
     Mismatch {
         recorded: String,
         found: Option<String>,
+        location: Location,
+    },
+    #[error(
+        "downloaded bundle is invalid or does not match the deployment's bundle {recorded} [{location}]"
+    )]
+    DownloadMismatch {
+        recorded: String,
         location: Location,
     },
     #[error("the deployment's source has no quorum bundle; pass --bundle [{location}]")]
@@ -1841,7 +1932,7 @@ pub(crate) fn select_deployment_bundle(
     recorded: Option<&str>,
     explicit: Option<Option<&str>>,
     local: Option<Option<&str>>,
-    org: &[serde_json::Value],
+    org: &[OrganizationBundle],
 ) -> Result<ReleaseBundle, BundleSelection> {
     match (recorded, explicit) {
         (Some(recorded), Some(found)) if found != Some(recorded) => {
@@ -1859,13 +1950,22 @@ pub(crate) fn select_deployment_bundle(
             if local == Some(Some(recorded)) {
                 return Ok(ReleaseBundle::Local);
             }
-            org.iter()
-                .find(|row| row["bundle_hash"].as_str() == Some(recorded))
-                .map(|row| ReleaseBundle::Org(row["data"].clone()))
+            let row = org
+                .iter()
+                .find(|row| row.bundle_hash.as_deref() == Some(recorded))
                 .ok_or_else(|| BundleSelection::NotFound {
                     recorded: recorded.to_string(),
                     location: std::panic::Location::caller(),
-                })
+                })?;
+            let data = row
+                .data
+                .as_deref()
+                .filter(|data| bundle_text_hash(data.get()).as_deref() == Some(recorded))
+                .ok_or_else(|| BundleSelection::DownloadMismatch {
+                    recorded: recorded.to_string(),
+                    location: std::panic::Location::caller(),
+                })?;
+            Ok(ReleaseBundle::Org(data.get().to_owned()))
         }
     }
 }
@@ -1878,22 +1978,38 @@ pub(crate) struct ReleaseTarget {
     pub(crate) deployment: Option<crate::apps::crud::DeploymentView>,
 }
 
-fn connection_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
-    loop {
-        if let Some(io) = error.downcast_ref::<std::io::Error>()
-            && matches!(
-                io.kind(),
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-            )
-        {
-            return true;
+fn io_error_kinds<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = std::io::ErrorKind> + 'a {
+    std::iter::successors(Some(error), |&e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>().map(std::io::Error::kind))
+}
+
+fn connection_closed(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+    )
+}
+
+fn transient_preflight_io(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::*;
+    io_error_kinds(error)
+        .any(|kind| connection_closed(kind) || matches!(kind, ConnectionRefused | TimedOut))
+}
+
+fn release_error(address: String, source: BoxError) -> SendShardError {
+    if io_error_kinds(source.as_ref()).any(connection_closed) {
+        SendShardError::ConnectionClosed {
+            location: std::panic::Location::caller(),
+            source,
         }
-        match error.source() {
-            Some(source) => error = source,
-            None => return false,
+    } else {
+        SendShardError::SendShard {
+            address,
+            location: std::panic::Location::caller(),
+            source,
         }
     }
 }
@@ -1985,14 +2101,37 @@ async fn preflight_destination(
     trust_path: &Path,
 ) -> Result<(), SendShardError> {
     use SendShardErrorCtx as Ctx;
-    let nonce = locksmith::release::random_nonce();
-    let destination = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        locksmith::release::crypto::Destination::connect(address, nonce.clone()),
-    )
-    .await
-    .with_context(Ctx::destination_attestation(address))?
-    .with_context(Ctx::destination_attestation(address))?;
+    use tokio::time::{Duration, Instant, sleep_until, timeout_at};
+
+    // Only this read-only exchange is safe to repeat. Verification and the
+    // holder's separate release connection must never be replayed here.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut backoff = Duration::from_millis(250);
+    let (nonce, destination) = loop {
+        let nonce = locksmith::release::random_nonce();
+        let result = timeout_at(
+            deadline,
+            locksmith::release::crypto::Destination::connect(address, nonce.clone()),
+        )
+        .await
+        .with_context(Ctx::destination_unavailable(address))?;
+        let source = match result {
+            Ok(destination) => break (nonce, destination),
+            Err(source) if transient_preflight_io(&source) => source,
+            Err(source) => return Err(source).with_context(Ctx::destination_attestation(address)),
+        };
+
+        // Preserve the last transport cause if another attempt won't fit.
+        let next = Instant::now() + backoff;
+        if next < deadline {
+            sleep_until(next).await;
+            if Instant::now() < deadline {
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+                continue;
+            }
+        }
+        return Err(source).with_context(Ctx::destination_unavailable(address));
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .with_context(Ctx::destination_verification(address, trust_path))?;
@@ -2081,62 +2220,60 @@ pub async fn send_shard(
         }
     };
 
-    // Resolve the bundle
+    // Keep downloaded bundles in memory until proof and pin checks have passed.
+    let mut save_download = false;
     let bundle_text = match &target.deployment {
         None => {
-            let bundle_file = if let Some(path) = bundle_path {
-                path
+            if let Some(bundle_file) = bundle_path.or_else(|| local_quorum_bundle(Path::new("."))) {
+                if !bundle_file.exists() {
+                    return Err(SendShardError::BundleMissing {
+                        bundle_file,
+                        location: std::panic::Location::caller(),
+                    });
+                }
+                fs::read_to_string(&bundle_file)
+                    .with_context(Ctx::read_bundle_file(&bundle_file))?
             } else {
-                if let Some(path) = local_quorum_bundle(Path::new(".")) {
-                    path
-                } else {
-                    // Try to pull from Caution API
-                    output::status("No local bundle found, checking Caution...");
-                    let config = client
-                        .ensure_authenticated()
-                        .await
-                        .with_context(Ctx::ensure_authenticated())?;
+                // Try to pull from Caution API
+                output::status("No local bundle found, checking Caution...");
+                let config = client
+                    .ensure_authenticated()
+                    .await
+                    .with_context(Ctx::ensure_authenticated())?;
 
-                    let bundles: Vec<serde_json::Value> = client
-                        .get_protected_json(
-                            &config.session_id,
-                            "/api/quorum-bundles",
-                            "Failed to fetch quorum bundles from Caution",
-                        )
-                        .await
-                        .with_context(Ctx::fetch_bundles())?;
+                let bundles: Vec<OrganizationBundle> = client
+                    .get_protected_json(
+                        &config.session_id,
+                        "/api/quorum-bundles",
+                        "Failed to fetch quorum bundles from Caution",
+                    )
+                    .await
+                    .with_context(Ctx::fetch_bundles())?;
 
-                    if bundles.is_empty() {
+                let bundle = match bundles.as_slice() {
+                    [] => {
                         return Err(SendShardError::NoBundleFound {
                             location: std::panic::Location::caller(),
                         });
                     }
-
-                    // Use the first bundle's data
-                    let bundle_data = bundles[0].get("data").ok_or_else(|| {
-                        SendShardError::MissingBundleData {
+                    [bundle] => bundle,
+                    _ => {
+                        return Err(SendShardError::MultipleBundles {
                             location: std::panic::Location::caller(),
-                        }
-                    })?;
+                        });
+                    }
+                };
+                let bundle_data =
+                    bundle
+                        .data
+                        .as_deref()
+                        .ok_or_else(|| SendShardError::MissingBundleData {
+                            location: std::panic::Location::caller(),
+                        })?;
 
-                    let secrets_dir = PathBuf::from(".caution/secrets");
-                    fs::create_dir_all(&secrets_dir).with_context(Ctx::create_secrets_dir())?;
-                    let path = secrets_dir.join("bundle.json");
-                    let json = serde_json::to_string_pretty(bundle_data)
-                        .with_context(Ctx::serialize_bundle())?;
-                    fs::write(&path, &json).with_context(Ctx::write_bundle(&path))?;
-                    output::status(format!("Bundle saved to {}", path.display()));
-                    path
-                }
-            };
-
-            if !bundle_file.exists() {
-                return Err(SendShardError::BundleMissing {
-                    bundle_file,
-                    location: std::panic::Location::caller(),
-                });
+                save_download = true;
+                bundle_data.get().to_owned()
             }
-            fs::read_to_string(&bundle_file).with_context(Ctx::read_bundle_file(&bundle_file))?
         }
         Some(deployment) => {
             let read =
@@ -2147,7 +2284,7 @@ pub async fn send_shard(
             let local_matches = local.as_deref().and_then(bundle_text_hash).is_some()
                 && local.as_deref().and_then(bundle_text_hash) == deployment.bundle_hash;
             // The organization's bundles are fetched only when no local file matches.
-            let org: Vec<serde_json::Value> = match (&deployment.bundle_hash, &explicit) {
+            let org: Vec<OrganizationBundle> = match (&deployment.bundle_hash, &explicit) {
                 (Some(_), None) if !local_matches => {
                     let config = client
                         .ensure_authenticated()
@@ -2182,9 +2319,7 @@ pub async fn send_shard(
                 ReleaseBundle::Explicit => explicit.unwrap_or_default(),
                 ReleaseBundle::Local => local.unwrap_or_default(),
                 // Kept in memory: a deployment release never overwrites local files.
-                ReleaseBundle::Org(data) => {
-                    serde_json::to_string_pretty(&data).with_context(Ctx::serialize_bundle())?
-                }
+                ReleaseBundle::Org(data) => data,
             }
         }
     };
@@ -2281,6 +2416,13 @@ pub async fn send_shard(
         Some(client),
     )
     .with_context(Ctx::parse_bundle())?;
+    if save_download {
+        let secrets_dir = PathBuf::from(".caution/secrets");
+        fs::create_dir_all(&secrets_dir).with_context(Ctx::create_secrets_dir())?;
+        let path = secrets_dir.join("bundle.json");
+        fs::write(&path, &bundle_text).with_context(Ctx::write_bundle(&path))?;
+        output::status(format!("Bundle saved to {}", path.display()));
+    }
     let proof: serde_json::Value =
         serde_json::from_str(&bundle_text).with_context(Ctx::parse_bundle())?;
     let names = crate::share_release::holder_names(client, &proof).await;
@@ -2390,20 +2532,7 @@ pub async fn send_shard(
         .map(|sent| (sent.response, sent.transport))
         .map_err(|error| Box::new(error) as BoxError)
     };
-    let (status, transport) = status.map_err(|source| {
-        if connection_closed(source.as_ref()) {
-            SendShardError::ConnectionClosed {
-                location: std::panic::Location::caller(),
-                source,
-            }
-        } else {
-            SendShardError::SendShard {
-                address: address_str,
-                location: std::panic::Location::caller(),
-                source,
-            }
-        }
-    })?;
+    let (status, transport) = status.map_err(|source| release_error(address_str, source))?;
 
     match status {
         locksmith::models::SendSignedEncryptedShardResponse::Accepted { remaining } => {
@@ -2441,8 +2570,8 @@ mod tests {
                 .alive()
                 .is_err()
         );
-        assert!(encrypt_secret_value(&recipient, "secret", false).is_err());
-        assert!(encrypt_secret_value(&recipient, "secret", true).is_ok());
+        assert!(encrypt_secret_value(&Recipient::V1(recipient.clone()), b"secret").is_err());
+        assert!(encrypt_secret_value(&Recipient::ImportedV0(recipient), b"secret").is_ok());
         let work = tempdir().unwrap();
         let env = work.path().join(".env");
         let bundle = work.path().join("bundle.json");
@@ -2468,8 +2597,8 @@ mod tests {
             .add_storage_encryption_subkey()
             .generate()
             .unwrap();
-        let revoked = cert.insert_packets([revocation]).unwrap();
-        assert!(encrypt_secret_value(&revoked, "secret", true).is_err());
+        let (revoked, _) = cert.insert_packets([revocation]).unwrap();
+        assert!(encrypt_secret_value(&Recipient::ImportedV0(revoked), b"secret").is_err());
     }
 
     #[test]
@@ -2519,11 +2648,13 @@ mod tests {
             1
         );
         let legacy: serde_json::Value = serde_json::from_str(text).unwrap();
+        let (loaded, _) = crate::quorum_legacy::load(text, true, None, None).unwrap();
+        let Recipient::ImportedV0(recipient) = Recipient::from_bundle(&loaded).unwrap() else {
+            panic!("expected legacy recipient")
+        };
         assert_eq!(
-            super::parse_quorum_bundle_public_key(text, true, None)
-                .unwrap()
-                .0,
-            legacy["original"]["public_key"].as_str().unwrap()
+            recipient,
+            load_recipient_cert(legacy["original"]["public_key"].as_str().unwrap()).unwrap()
         );
         assert!(output.join("SECRET.asc").exists());
     }
@@ -2636,6 +2767,49 @@ mod tests {
         )));
     }
 
+    const STARTING: &str =
+        "Destination may still be starting. No share was sent. Wait a few seconds and retry.";
+
+    async fn receive_attestation_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (tokio::net::TcpStream, String) {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncReadExt;
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let length = stream.read_u32().await.unwrap();
+        assert!((32..=4096).contains(&length));
+        let mut frame = vec![0; length as usize];
+        stream.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame[..32], &Sha256::digest(&frame[32..])[..]);
+        let request: locksmith::models::GeneratePublicKeyRequest =
+            serde_json::from_slice(&frame[32..]).unwrap();
+        assert_eq!(hex::decode(&request.nonce).unwrap().len(), 32);
+        (stream, request.nonce)
+    }
+
+    #[test]
+    fn destination_preflight_retries_only_transient_io() {
+        use std::io::{Error, ErrorKind::*};
+        for kind in [
+            ConnectionRefused,
+            ConnectionReset,
+            ConnectionAborted,
+            BrokenPipe,
+            UnexpectedEof,
+            TimedOut,
+        ] {
+            assert!(super::transient_preflight_io(&Error::from(kind)));
+        }
+        for kind in [InvalidData, PermissionDenied, Other] {
+            let error = Error::new(kind, "connection refused: unexpected end of file");
+            assert!(!super::transient_preflight_io(&error));
+        }
+    }
+
     #[test]
     fn malformed_trust_hints_name_the_path_and_matching_verify_command() {
         use super::SendShardError;
@@ -2685,13 +2859,59 @@ mod tests {
 
     #[tokio::test]
     async fn destination_preflight_eof_is_not_ambiguous_share_acceptance() {
-        use tokio::io::AsyncReadExt;
+        use dterror::ResultExt;
+        use std::error::Error;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let start = tokio::time::Instant::now();
         let receiver = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = [0; 4096];
-            assert!(stream.read(&mut bytes).await.unwrap() > 0);
+            let (first, nonce) = receive_attestation_request(&listener).await;
+            drop(first);
+            let (_second, next_nonce) = receive_attestation_request(&listener).await;
+            assert_ne!(nonce, next_nonce);
+            // Leave less than one backoff before EOF, so this is the last attempt.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_millis(29_750) - start.elapsed()).await;
+            tokio::time::resume();
+        });
+        let error: crate::RunError = super::preflight_destination(
+            address,
+            &Default::default(),
+            std::path::Path::new(".caution/trusted_hashes.json"),
+        )
+        .await
+        .with_context(crate::RunErrorCtx::command_dispatch())
+        .unwrap_err();
+        assert!(matches!(error, crate::RunError::CommandDispatch { .. }));
+        let preflight = error.source().unwrap();
+        assert!(preflight.to_string().contains(STARTING), "{preflight}");
+        assert!(!preflight.to_string().contains("check its status"));
+        let cause = preflight.source().unwrap();
+        assert!(cause.is::<locksmith::release::Error>());
+        assert_eq!(
+            super::io_error_kinds(cause).next(),
+            Some(std::io::ErrorKind::UnexpectedEof)
+        );
+        receiver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn destination_preflight_retries_share_one_deadline() {
+        use std::error::Error;
+        use tokio::time::{Duration, Instant};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let start = Instant::now();
+        let receiver = tokio::spawn(async move {
+            let (first, _) = receive_attestation_request(&listener).await;
+            // Only pause once connected. Tokio auto-advances past pending socket I/O.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::time::resume();
+            drop(first);
+            let (_second, _) = receive_attestation_request(&listener).await;
+            tokio::time::pause();
+            std::future::pending::<()>().await;
         });
         let error = super::preflight_destination(
             address,
@@ -2700,12 +2920,48 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(
-            error,
-            super::SendShardError::DestinationAttestation { .. }
-        ));
-        assert!(error.to_string().contains("No share was sent"));
-        receiver.await.unwrap();
+        receiver.abort();
+        assert!(error.to_string().contains(STARTING), "{error}");
+        assert!(error.source().unwrap().is::<tokio::time::error::Elapsed>());
+        assert_eq!(start.elapsed().as_secs(), 30);
+    }
+
+    #[tokio::test]
+    async fn destination_preflight_stops_on_malformed_reply_or_invalid_evidence() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+        for (payload, decoded) in [
+            ("unexpected end of file", false),
+            (r#"{"attestation":[0]}"#, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let receiver = tokio::spawn(async move {
+                if decoded {
+                    // A fresh connection after startup reaches verification exactly once.
+                    drop(receive_attestation_request(&listener).await);
+                }
+                let (mut stream, _) = receive_attestation_request(&listener).await;
+                stream.write_u32(32 + payload.len() as u32).await.unwrap();
+                stream.write_all(&Sha256::digest(payload)).await.unwrap();
+                stream.write_all(payload.as_bytes()).await.unwrap();
+                // Shut down the listener so a retry would fail with connection refused.
+            });
+            let error = super::preflight_destination(
+                address,
+                &Default::default(),
+                std::path::Path::new(".caution/trusted_hashes.json"),
+            )
+            .await
+            .unwrap_err();
+            receiver.await.unwrap();
+            assert!(!error.to_string().contains(STARTING));
+            assert!(match error {
+                super::SendShardError::DestinationVerification { .. } => decoded,
+                super::SendShardError::DestinationAttestation { .. } => !decoded,
+                _ => false,
+            });
+        }
     }
 
     #[test]
@@ -2724,7 +2980,7 @@ mod tests {
         );
         let io = std::io::Error::other("unexpected end of file");
         assert!(
-            !super::connection_closed(&io),
+            !super::io_error_kinds(&io).any(super::connection_closed),
             "do not classify errors by their text"
         );
         let selected = super::SendShardError::SelectHolder {
@@ -2741,26 +2997,14 @@ mod tests {
 
     #[tokio::test]
     async fn destination_eof_is_detected_through_real_locksmith_error_chain() {
-        use keymaker_models::generate_quorum::{GenerateQuorumBundle, v1};
-        use tokio::io::AsyncReadExt;
+        use keymaker_models::generate_quorum::v1;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let receiver = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                use sha2::{Digest, Sha256};
-                let length = stream.read_u32().await.unwrap();
-                assert!(
-                    (32..=4096).contains(&length),
-                    "invalid attestation frame length"
-                );
-                let mut frame = vec![0; length as usize];
-                stream.read_exact(&mut frame).await.unwrap();
-                assert_eq!(&frame[..32], &Sha256::digest(&frame[32..])[..]);
-                let request: locksmith::models::GeneratePublicKeyRequest =
-                    serde_json::from_slice(&frame[32..]).unwrap();
-                assert_eq!(hex::decode(request.nonce).unwrap().len(), 32);
-            })
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                receive_attestation_request(&listener),
+            )
             .await
             .unwrap();
             // Close after the client's attestation request, before any share is sent.
@@ -2784,7 +3028,7 @@ mod tests {
                 &mut shardfile,
             )
             .unwrap();
-        let bundle = GenerateQuorumBundle::V1(v1::GenerateQuorumResponse {
+        let bundle = v1::GenerateQuorumResponse {
             bundle_id: [0; 16],
             label: Default::default(),
             keyring: vec![v1::Key::OpenPGP {
@@ -2794,7 +3038,7 @@ mod tests {
             max: 1,
             shardfile: String::from_utf8(shardfile).unwrap(),
             public_key: String::new(),
-        });
+        };
         let work = tempdir().unwrap();
         let private_key = work.path().join("holder.asc");
         std::fs::write(&private_key, holder.as_tsk().armored().to_vec().unwrap()).unwrap();
@@ -2807,14 +3051,21 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(super::connection_closed(&error), "{error:?}");
+        let error = super::release_error(address.to_string(), Box::new(error));
+        assert!(matches!(
+            error,
+            super::SendShardError::ConnectionClosed { .. }
+        ));
+        let warning = error.to_string();
+        assert!(warning.contains("check its status before retrying"));
+        assert!(!warning.contains("No share was sent"));
         receiver.await.unwrap();
     }
 
     use super::openpgp;
     use super::{
-        encrypt_env_file, encrypt_secret_value, keymaker_cert_eligibility, load_recipient_cert,
-        parse_env_assignments, resolve_quorum_parameters,
+        Recipient, encrypt_env_file, encrypt_secret_value, keymaker_cert_eligibility,
+        load_recipient_cert, parse_env_assignments, resolve_quorum_parameters,
     };
     use openpgp::cert::prelude::*;
     use openpgp::serialize::SerializeInto;
@@ -2871,7 +3122,7 @@ export MISSING_EQUALS\n",
     fn encrypt_secret_value_outputs_armored_pgp_message() {
         let public_key = test_public_key();
         let recipient = load_recipient_cert(&public_key).unwrap();
-        let encrypted = encrypt_secret_value(&recipient, "super-secret", false).unwrap();
+        let encrypted = encrypt_secret_value(&Recipient::V1(recipient), b"super-secret").unwrap();
 
         assert!(encrypted.starts_with("-----BEGIN PGP MESSAGE-----"));
         assert!(encrypted.contains("-----END PGP MESSAGE-----"));

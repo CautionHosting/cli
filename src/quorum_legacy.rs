@@ -89,26 +89,32 @@ pub(crate) fn load(
     policy_path: Option<&Path>,
     client: Option<&ApiClient>,
 ) -> Result<(LoadedBundle, Option<SystemTime>), InitError> {
-    let legacy = legacy::is_imported_json(text).with_context(Ctx::new("invalid bundle format"))?;
-    let policy = if legacy {
-        None
-    } else {
-        serde_json::from_str::<keymaker_models::generate_quorum::GenerateQuorumResponse>(text)
-            .with_context(Ctx::new(
-                "expected proofed V1 or ImportedV0; raw V0 requires secret import-legacy",
-            ))?;
-        Some(verification_policy(client, policy_path)?)
-    };
-    match policy {
-        Some((policy, path)) => {
-            match locksmith::bundle::load_recovery_json(text, Some(&policy), allow_legacy) {
-                Ok(bundle) => Ok(bundle),
-                Err(error) => Err(error).with_context(Ctx::new(&bundle_proof_error(&path))),
-            }
-        }
-        None => locksmith::bundle::load_recovery_json(text, None, allow_legacy)
-            .with_context(Ctx::new("unable to load quorum bundle")),
+    let (loaded, at) = verify(text, allow_legacy, policy_path, client)?;
+    if loaded.bundle_id().is_some() {
+        let client = client.ok_or_else(|| InitError::invalid("missing Platform for bundle pin"))?;
+        crate::quorum_trust::pin_verified(&client.base_url, &loaded)?;
     }
+    Ok((loaded, at))
+}
+
+// Proof verification alone is for explicit pin replacement. Normal readers use load.
+pub(crate) fn verify(
+    text: &str,
+    allow_legacy: bool,
+    policy_path: Option<&Path>,
+    client: Option<&ApiClient>,
+) -> Result<(LoadedBundle, Option<SystemTime>), InitError> {
+    let legacy = legacy::is_imported_json(text).with_context(Ctx::new("invalid bundle format"))?;
+    if legacy {
+        return locksmith::bundle::load_recovery_json(text, None, allow_legacy)
+            .with_context(Ctx::new("unable to load quorum bundle"));
+    }
+    let response = serde_json::from_str(text).with_context(Ctx::new(
+        "expected proofed V1, V2 or ImportedV0; raw V0 requires secret import-legacy",
+    ))?;
+    let (policy, path) = verification_policy(client, policy_path)?;
+    locksmith::bundle::load_verified_response(response, &policy)
+        .with_context(Ctx::new(&bundle_proof_error(&path)))
 }
 
 pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), InitError> {
