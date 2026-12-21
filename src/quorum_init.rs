@@ -57,7 +57,10 @@ pub(crate) fn hint_removed_flags(error: &mut clap::Error) {
 
     if error.kind() == ErrorKind::UnknownArgument
         && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
-        && matches!(arg.as_str(), "--from-org-users" | "--from-members" | "--caution-backed")
+        && matches!(
+            arg.as_str(),
+            "--from-org-users" | "--from-members" | "--caution-backed"
+        )
     {
         let mut hint = StyledStr::new();
         hint.push_str(HOLDER_SYNTAX);
@@ -349,13 +352,16 @@ impl PgpKeySelector {
 impl std::str::FromStr for PgpSelection {
     type Err = InitError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (user, key) = text.split_once('=').ok_or_else(|| InitError::invalid(PGP_KEY_EXAMPLE))?;
+        let (user, key) = text
+            .split_once('=')
+            .ok_or_else(|| InitError::invalid(PGP_KEY_EXAMPLE))?;
         Ok(Self {
             user: user.parse().with_context(Ctx::new(PGP_KEY_EXAMPLE))?,
             key: match Uuid::parse_str(key.trim()) {
                 Ok(id) => PgpKeySelector::Id(id),
                 Err(_) => PgpKeySelector::Fingerprint(
-                    normalized_fingerprint(key).ok_or_else(|| InitError::invalid(PGP_KEY_EXAMPLE))?,
+                    normalized_fingerprint(key)
+                        .ok_or_else(|| InitError::invalid(PGP_KEY_EXAMPLE))?,
                 ),
             },
         })
@@ -1006,12 +1012,9 @@ async fn run_inner(
         ));
     }
     let config = if endpoint.is_none() || !options.holders.is_empty() || !options.no_upload {
-        Some(
-            client
-                .ensure_authenticated()
-                .await
-                .with_context(Ctx::new("quorum initialization requires authentication; run `caution login` and retry"))?,
-        )
+        Some(client.ensure_authenticated().await.with_context(Ctx::new(
+            "quorum initialization requires authentication; run `caution login` and retry",
+        ))?)
     } else {
         None
     };
