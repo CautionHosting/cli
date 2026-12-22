@@ -1,4 +1,4 @@
-use super::destination::{OLD_KEY_SERVICE, ReleaseDestination, post_prepare};
+use super::destination::{OLD_KEY_SERVICE, ReleaseDestination, X_WING_REQUIRED, post_prepare};
 use axum::{Router, http::StatusCode, routing::post};
 use locksmith::{
     models::DestinationEnvelope,
@@ -62,6 +62,34 @@ fn xwing_receiver_uses_v2_with_the_verified_envelope() {
     assert_eq!(destination.transport(), Transport::XWing);
     assert_eq!(destination.envelope().as_ref(), Some(&envelope));
     destination.check_prepared(None, Some(&expected)).unwrap();
+}
+
+#[test]
+fn v2_bundles_need_an_x_wing_destination() {
+    use keymaker_models::generate_quorum::{GenerateQuorumBundle, GenerateQuorumResponse, v1};
+    let v2: GenerateQuorumResponse =
+        serde_json::from_str(include_str!("../../tests/fixtures/v2-passkey-bundle.json")).unwrap();
+    let v1 = GenerateQuorumBundle::V1(v1::GenerateQuorumResponse {
+        bundle_id: [1; 16],
+        label: Default::default(),
+        threshold: 1,
+        max: 1,
+        keyring: vec![],
+        shardfile: String::new(),
+        public_key: String::new(),
+    });
+    let legacy = classify(&[7; 32], None).unwrap();
+    let error = legacy.check_bundle(&v2.data).unwrap_err().to_string();
+    assert!(error.contains(X_WING_REQUIRED), "{error}");
+    assert_eq!(
+        X_WING_REQUIRED,
+        "This post-quantum bundle needs an application runtime with X-Wing support. Rebuild and redeploy the application."
+    );
+    legacy.check_bundle(&v1).unwrap();
+    let (user_data, envelope, _) = xwing_receiver();
+    let xwing = classify(&user_data, Some(&envelope)).unwrap();
+    xwing.check_bundle(&v1).unwrap();
+    xwing.check_bundle(&v2.data).unwrap();
 }
 
 #[test]

@@ -533,8 +533,9 @@ Use `--holder <username-or-fingerprint>` if the keyring matches several holders.
 For a smartcard, omit `--keyring`. In V2, only holders declared classical at
 quorum creation can use smartcards.
 
-V1 passkey holders can use `caution --qr secret send-shard -d <deployment>` for
-browser approval under their own login. Compare the CLI and browser approval
+Passkey holders can use `caution --qr secret send-shard -d <deployment>` for
+browser approval under their own login. For a V2 bundle, the application runtime
+must support X-Wing; otherwise the CLI sends no share. Compare the CLI and browser approval
 details and codes before approving, then wait for the destination's
 acknowledgement. See [holder approval](docs/share-recovery.md).
 

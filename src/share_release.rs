@@ -4,7 +4,9 @@ use crate::{
     quorum_init::{InitError, InitErrorCtx as Ctx},
 };
 use dterror::ResultExt;
-use keymaker_models::generate_quorum::{GenerateQuorumBundle, GenerateQuorumResponse, v1::Key};
+use keymaker_models::generate_quorum::{
+    GenerateQuorumBundle, GenerateQuorumResponse, v1::Key, v2::Holder,
+};
 use locksmith::{
     client::SentShard,
     release::{self, *},
@@ -635,6 +637,36 @@ use destination::{ReleaseDestination, post_prepare};
 #[cfg(test)]
 #[path = "share_release/destination_tests.rs"]
 mod destination_tests;
+#[cfg(test)]
+#[path = "share_release/recovery_tests.rs"]
+mod recovery_tests;
+
+/// The certificate of the passkey holder at `position`, which must be the requested `holder`.
+fn passkey_certificate<'a>(
+    bundle: &'a GenerateQuorumBundle,
+    position: u8,
+    holder: &str,
+) -> Result<&'a str, InitError> {
+    let position = usize::from(position);
+    let cert = match bundle {
+        GenerateQuorumBundle::V1(data) => match data.keyring.get(position) {
+            Some(Key::WebAuthn { cert, .. }) => Some(cert),
+            Some(Key::OpenPGP { .. }) | None => None,
+        },
+        GenerateQuorumBundle::V2(data) => match data.keyring.get(position) {
+            Some(Holder::WebAuthn { cert, .. }) => Some(cert),
+            Some(Holder::Hybrid { .. } | Holder::Classical { .. }) | None => None,
+        },
+    }
+    .ok_or_else(|| InitError::invalid("unexpected release holder"))?;
+    let fingerprint = Cert::from_bytes(cert.as_bytes())
+        .with_context(Ctx::new("invalid holder certificate"))?
+        .fingerprint();
+    if fingerprint.to_string() != holder {
+        return Err(InitError::invalid("unexpected release holder"));
+    }
+    Ok(cert)
+}
 
 pub(crate) async fn recover(
     client: &ApiClient,
@@ -687,9 +719,6 @@ async fn recover_inner(
     generation_time: Option<std::time::SystemTime>,
     native: &mut RecoveryApproval,
 ) -> Result<SentShard, InitError> {
-    let GenerateQuorumBundle::V1(data) = &bundle.data else {
-        return Err(InitError::invalid("V2 bundles have no passkey holders"));
-    };
     let address = summary.address;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -714,6 +743,8 @@ async fn recover_inner(
     if begun.data.request_hash != release::hash(&begin).with_context(Ctx::new("begin binding"))? {
         return Err(InitError::invalid("release begin request was substituted"));
     }
+    let holder_cert =
+        passkey_certificate(&bundle.data, begun.data.context.holder_position, &holder)?;
     let destination =
         release::crypto::Destination::connect(address, begun.data.context.transport_nonce.clone())
             .await
@@ -731,6 +762,7 @@ async fn recover_inner(
         &begun.data.context.transport_nonce,
         &begun.data.context.bundle_hash,
     )?;
+    transport.check_bundle(&bundle.data)?;
     let prepare = PrepareRequest {
         version: transport.version(),
         session_id: begun.data.session_id.clone(),
@@ -850,15 +882,9 @@ async fn recover_inner(
         &complete,
     )
     .await?;
-    let Some(Key::WebAuthn { cert, .. }) = data
-        .keyring
-        .get(usize::from(prepared.context.holder_position))
-    else {
-        return Err(InitError::invalid("unexpected release holder"));
-    };
     let generation_time = locksmith::custody::generation_time(generation_time)
         .with_context(Ctx::new("authenticated bundle generation time required"))?;
-    release::crypto::verify_request(cert, &encrypted, generation_time)
+    release::crypto::verify_request(holder_cert, &encrypted, generation_time)
         .with_context(Ctx::new("verify holder signature"))?;
     output::status("Submitting encrypted share to the destination…");
     let response = destination

@@ -36,7 +36,7 @@ classical at quorum creation can use smartcards.
 caution secret send-shard -d <deployment-id> --holder alice
 ```
 
-### V1 passkey holders
+### Passkey holders
 
 Use a credential captured in the bundle. For phone or browser approval, use
 your own Caution login and add `--qr`.
@@ -49,6 +49,10 @@ caution --qr secret send-shard --holder bob
 Compare the CLI and browser approval details and codes before approving. Wait
 for the destination's acknowledgement. If an approval is cancelled or expires,
 start a fresh attempt.
+
+Shares of V2 bundles are sent over X-Wing only. If the application runtime does
+not support it, the CLI stops before it asks for approval and sends no share.
+Rebuild and redeploy the application, then retry.
 
 ### Service trust
 

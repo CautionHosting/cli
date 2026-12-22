@@ -6,6 +6,7 @@
 use super::decode_response;
 use crate::quorum_init::{InitError, InitErrorCtx as Ctx};
 use dterror::ResultExt;
+use keymaker_models::generate_quorum::GenerateQuorumBundle;
 use locksmith::{
     models::DestinationEnvelope,
     release::{Attested, PrepareRequest, Prepared, PreparedXWing, Version},
@@ -19,6 +20,9 @@ use locksmith::{
 /// What a key service that predates release V2 makes of a V2 `prepare`.
 pub(super) const OLD_KEY_SERVICE: &str =
     "the key service does not support X-Wing release yet; this application's receiver requires it";
+
+/// Why a V2 bundle is not released to a receiver without X-Wing.
+pub(super) const X_WING_REQUIRED: &str = "This post-quantum bundle needs an application runtime with X-Wing support. Rebuild and redeploy the application.";
 
 pub(super) enum ReleaseDestination {
     /// A bare X25519 key, attested by a receiver built before M1.
@@ -68,6 +72,18 @@ impl ReleaseDestination {
                     },
                 })
             }
+        }
+    }
+
+    /// Shares of a V2 bundle travel over X-Wing only. Call this before `prepare`.
+    #[track_caller]
+    pub(super) fn check_bundle(&self, bundle: &GenerateQuorumBundle) -> Result<(), InitError> {
+        match (bundle, self) {
+            (GenerateQuorumBundle::V2(_), Self::Legacy { .. }) => {
+                Err(InitError::invalid(X_WING_REQUIRED))
+            }
+            (GenerateQuorumBundle::V2(_), Self::XWing { .. })
+            | (GenerateQuorumBundle::V1(_), _) => Ok(()),
         }
     }
 

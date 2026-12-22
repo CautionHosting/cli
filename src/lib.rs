@@ -4543,6 +4543,12 @@ async fn run_cli(mut cli: Cli) -> Result<(), RunError> {
 
 #[cfg(test)]
 mod tests {
+    pub(crate) mod passkey_bundle {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/passkey_bundle.rs"
+        ));
+    }
     pub(crate) mod hybrid {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
