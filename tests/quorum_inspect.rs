@@ -126,10 +126,17 @@ fn encrypt_names_missing_environment_file_and_keeps_debug_details_verbose_only()
         );
     }
     let verbose = secret_error(dir.path(), "encrypt", &["--verbose"]);
+    // Source paths are relative to the workspace, which can be a parent of this repository.
+    let root = file!().strip_suffix("tests/quorum_inspect.rs").unwrap();
     assert!(
-        verbose.contains("command execution failed [src/lib.rs:"),
+        verbose.contains(&format!("command execution failed [{root}src/lib.rs:")),
         "{verbose}"
     );
-    assert!(verbose.contains("Failed to encrypt env file [src/secrets.rs:"));
+    assert!(
+        verbose.contains(&format!(
+            "Failed to encrypt env file [{root}src/secrets.rs:"
+        )),
+        "{verbose}"
+    );
     assert!(verbose.contains("No secrets file found at"));
 }
