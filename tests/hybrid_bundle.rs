@@ -491,7 +491,12 @@ mod pinning {
         Deployment,
     }
 
-    async fn check_download(data: &str, target: Download, expected_error: &str, valid: bool) {
+    async fn check_download(
+        data: &str,
+        target: Download,
+        expected_error: &str,
+        valid: bool,
+    ) -> String {
         let deployment = matches!(target, Download::Deployment);
         let work = project();
         let dir = work.path();
@@ -561,6 +566,7 @@ mod pinning {
         } else {
             assert!(!download.exists());
         }
+        stderr.into_owned()
     }
 
     #[tokio::test]
@@ -574,13 +580,14 @@ mod pinning {
     async fn download_rejects_duplicate_field_before_pinning() {
         let duplicate = V2.replacen(r#""threshold": 2"#, r#""threshold": 1, "threshold": 2"#, 1);
         assert_ne!(duplicate, V2);
-        check_download(
+        let stderr = check_download(
             &duplicate,
             Download::App,
-            "Failed to parse bundle JSON",
+            "Failed to parse or verify the quorum bundle",
             false,
         )
         .await;
+        assert!(stderr.contains("duplicate field `threshold`"), "{stderr}");
     }
 
     #[tokio::test]
