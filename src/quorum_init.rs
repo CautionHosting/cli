@@ -20,11 +20,12 @@ use keymaker_models::generate_quorum::{
 use locksmith::bundle::{KeymakerPcrPolicy, LoadedBundle, RecoverySource};
 use sequoia_openpgp::{
     Cert,
-    cert::{CertParser, raw::RawCertParser},
+    cert::{CertBuilder, CertParser, prelude::SubkeyBuilder, raw::RawCertParser},
+    packet::key::Key4,
     parse::Parse,
     policy::{NullPolicy, StandardPolicy},
-    serialize::Serialize as _,
-    types::PublicKeyAlgorithm,
+    serialize::{Serialize as _, SerializeInto as _},
+    types::{KeyFlags, PublicKeyAlgorithm},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -96,6 +97,12 @@ impl InitError {
     }
 }
 use InitErrorCtx as Ctx;
+
+/// What this CLI cannot tell about the passkey holders of a V2 bundle.
+pub(crate) const V2_PASSKEY_UNCHECKED: &str = "This CLI does not check the key-service generation, that the key service issued the passkey holders' certificates, or whose passkey credentials the bundle lists.";
+
+/// How a passkey holder of a V2 bundle is shown. It never counts as classical.
+pub(crate) const V2_PASSKEY_LABEL: &str = "Passkey (post-quantum share)";
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,11 +187,6 @@ impl Options {
         if let Some(max) = self.max {
             check_v2_holder_count(usize::from(max))?;
         }
-        if self.holders.iter().any(|holder| holder.webauthn) {
-            return Err(InitError::invalid(
-                "hybrid-required only supports external PGP holders, including declared classical cards. WebAuthn is unsupported. Use --holder alice=external-pgp with a suitable registered key or omit --profile hybrid-required to use passkeys.",
-            ));
-        }
         if self.classical_holders.iter().collect::<HashSet<_>>().len()
             != self.classical_holders.len()
         {
@@ -192,7 +194,7 @@ impl Options {
                 "duplicate --classical-holder fingerprint",
             ));
         }
-        remaining_pq_shares(self.threshold.unwrap_or(1), self.classical_holders.len())?;
+        pq_shares_needed(self.threshold.unwrap_or(1), self.classical_holders.len())?;
         Ok(())
     }
 
@@ -232,16 +234,31 @@ impl Options {
     }
 }
 
-fn remaining_pq_shares(threshold: u8, classical: usize) -> Result<String, InitError> {
+/// How many post-quantum shares a threshold needs beside all classical ones. At least one.
+fn pq_shares_needed(threshold: u8, classical: usize) -> Result<usize, InitError> {
     if classical >= usize::from(threshold) {
         return Err(InitError::invalid(format!(
             "classical holder count {classical} must be less than threshold {threshold}"
         )));
     }
-    let remaining = usize::from(threshold) - classical;
-    Ok(format!(
-        "An attacker who breaks every classical key still needs {remaining} of the post-quantum shares."
-    ))
+    Ok(usize::from(threshold) - classical)
+}
+
+fn remaining_pq_shares(
+    threshold: u8,
+    classical: usize,
+    passkeys: bool,
+) -> Result<String, InitError> {
+    let remaining = pq_shares_needed(threshold, classical)?;
+    Ok(if passkeys {
+        format!(
+            "For stored shares, an attacker who breaks every classical key still needs {remaining} of the post-quantum shares. Passkey approvals use P-256, which is not post-quantum: an attacker who breaks it could forge an approval."
+        )
+    } else {
+        format!(
+            "An attacker who breaks every classical key still needs {remaining} of the post-quantum shares."
+        )
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -454,10 +471,48 @@ async fn organization_scope(
     })
 }
 
+/// A new hybrid holder that shares no key with any other. Its secret keys are dropped.
+fn stand_in_holder() -> Result<Holder, InitError> {
+    let failed = || Ctx::new("unable to generate a certificate");
+    let (cert, _) = CertBuilder::new()
+        .set_profile(sequoia_openpgp::Profile::RFC4880)
+        .with_context(failed())?
+        .add_signing_subkey()
+        .add_authentication_subkey()
+        .generate()
+        .with_context(failed())?;
+    let signer = cert
+        .primary_key()
+        .key()
+        .clone()
+        .parts_into_secret()
+        .and_then(|key| key.into_keypair())
+        .with_context(failed())?;
+    let key = Key4::generate_mlkem768_x25519().with_context(failed())?;
+    let created = key.creation_time();
+    let fingerprint = key.fingerprint();
+    let policy = StandardPolicy::new();
+    let valid = cert.with_policy(&policy, None).with_context(failed())?;
+    let flags = KeyFlags::empty().set_storage_encryption();
+    let cert = SubkeyBuilder::new(valid, key.into(), flags)
+        .and_then(|builder| builder.set_signature_creation_time(created))
+        .and_then(|builder| builder.set_primary_key_signer(signer).attach_cert())
+        .with_context(failed())?;
+    let key =
+        KeyIdentity::from_subkey(&cert, &fingerprint, SystemTime::now()).with_context(failed())?;
+    // Only the public certificate is serialized.
+    let armored = cert.armored().to_vec().with_context(failed())?;
+    let armored = String::from_utf8(armored).with_context(failed())?;
+    Holder::hybrid(armored, key).with_context(failed())
+}
+
+/// Select the PGP holders' storage subkeys. `passkeys` other holders complete the quorum; their
+/// certificates do not exist yet.
 fn select_hybrid_holders(
     certificates: &[String],
     classical_holders: &[String],
     threshold: u8,
+    passkeys: usize,
 ) -> Result<Vec<Holder>, InitError> {
     let at = SystemTime::now();
     let mut declared: HashSet<_> = classical_holders.iter().map(String::as_str).collect();
@@ -508,8 +563,30 @@ fn select_hybrid_holders(
             "--classical-holder {fp} does not name a selected holder"
         )));
     }
-    v2::openpgp::validate_holders(threshold, holders.len() as u8, &holders, at)
+    if passkeys == 0 {
+        v2::openpgp::validate_holders(threshold, holders.len() as u8, &holders, at)
+            .with_context(Ctx::new("invalid hybrid quorum holders"))?;
+        return Ok(holders);
+    }
+    // The shared check needs a complete quorum. Apply its threshold rule to the real one here, then
+    // check the PGP holders beside a stand-in for the passkey holders. The stand-in is hybrid, so
+    // one more than the classical count is always a valid threshold, and it is never returned.
+    let classical = classical_holders.len();
+    pq_shares_needed(threshold, classical)?;
+    if usize::from(threshold) > holders.len() + passkeys {
+        return Err(InitError::invalid("invalid hybrid quorum holders"));
+    }
+    if !holders.is_empty() {
+        let mut checked = holders.clone();
+        checked.push(stand_in_holder().with_context(Ctx::new("unable to check PGP holders"))?);
+        v2::openpgp::validate_holders(
+            classical as u8 + 1,
+            checked.len() as u8,
+            &checked,
+            SystemTime::now(),
+        )
         .with_context(Ctx::new("invalid hybrid quorum holders"))?;
+    }
     Ok(holders)
 }
 
@@ -977,15 +1054,69 @@ pub(crate) async fn run(client: &ApiClient, options: Options) -> Result<(), Init
     run_inner(client, options, interactive, environment.as_deref()).await
 }
 
+/// What the bundle must hold at one position of its keyring.
+enum ExpectedHolder {
+    /// Exactly this certificate and storage subkey.
+    Pgp(Holder),
+    /// A passkey holder. The key service issues its certificate during generation.
+    Passkey,
+}
+
 struct HybridSelection {
-    keyring: Vec<Holder>,
+    holders: Vec<ExpectedHolder>,
     scope: ApplicationScope,
 }
 
 impl HybridSelection {
+    /// Local certificates come first, then the participants in their selected order.
+    fn new(
+        pgp: Vec<Holder>,
+        local: usize,
+        participants: &[Participant],
+        scope: ApplicationScope,
+    ) -> Result<Self, InitError> {
+        let mut pgp = pgp.into_iter().map(ExpectedHolder::Pgp);
+        let mut holders: Vec<_> = pgp.by_ref().take(local).collect();
+        for participant in participants {
+            holders.push(if participant.key_source == "caution_backed_pgp" {
+                ExpectedHolder::Passkey
+            } else {
+                pgp.next()
+                    .ok_or_else(|| InitError::invalid("missing PGP holder certificate"))?
+            });
+        }
+        Ok(Self { holders, scope })
+    }
+
+    /// The PGP holders of a direct request, which has no passkey holders.
+    fn direct_keyring(&self) -> Result<Vec<Holder>, InitError> {
+        self.holders
+            .iter()
+            .map(|holder| match holder {
+                ExpectedHolder::Pgp(holder) => Ok(holder.clone()),
+                ExpectedHolder::Passkey => Err(InitError::invalid(DIRECT_WEBAUTHN_ERROR)),
+            })
+            .collect()
+    }
+
+    fn holders_match(&self, returned: &[Holder]) -> bool {
+        let mut generations = returned.iter().filter_map(Holder::service_generation);
+        let first = generations.next();
+        returned.len() == self.holders.len()
+            && self
+                .holders
+                .iter()
+                .zip(returned)
+                .all(|(expected, holder)| match expected {
+                    ExpectedHolder::Pgp(expected) => expected == holder,
+                    ExpectedHolder::Passkey => matches!(holder, Holder::WebAuthn { .. }),
+                })
+            && generations.all(|generation| Some(generation) == first)
+    }
+
     fn check(&self, returned: &v2::GenerateQuorumResponse) -> Result<(), InitError> {
         if returned.application_scope != self.scope
-            || returned.keyring != self.keyring
+            || !self.holders_match(&returned.keyring)
             || returned.crypto_profile != v2::CRYPTO_PROFILE
             || returned.derivation_profile != v2::DERIVATION_PROFILE
             || returned.minimum_share_transport != v2::MINIMUM_SHARE_TRANSPORT
@@ -996,6 +1127,24 @@ impl HybridSelection {
         }
         Ok(())
     }
+}
+
+/// The passkey holders of a created bundle. [`HybridSelection::check`] saw one generation.
+fn passkey_holder_lines(keyring: &[Holder]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut generation = None;
+    for (index, holder) in keyring.iter().enumerate() {
+        if let Some(named) = holder.service_generation() {
+            generation = Some(named);
+            lines.push(format!("  Holder {} · {V2_PASSKEY_LABEL}", index + 1));
+        }
+    }
+    if let Some(generation) = generation {
+        lines.push(format!(
+            "Key-service generation {generation}, as stated in the bundle. {V2_PASSKEY_UNCHECKED}"
+        ));
+    }
+    lines
 }
 
 async fn run_inner(
@@ -1065,20 +1214,20 @@ async fn run_inner(
     let (hybrid, holder_warnings) = match options.profile {
         Profile::Classical => (None, unique_certificates(&certificates)?),
         Profile::HybridRequired => {
-            if participants.iter().any(|p| p.key_source != "existing_pgp") {
-                return Err(InitError::invalid(
-                    "WebAuthn holders are unsupported with hybrid-required",
-                ));
-            }
-            let keyring =
-                select_hybrid_holders(&certificates, &options.classical_holders, threshold)?;
+            let pgp = select_hybrid_holders(
+                &certificates,
+                &options.classical_holders,
+                threshold,
+                count - certificates.len(),
+            )?;
             let scope = if endpoint.is_some() {
                 ApplicationScope::Standalone
             } else {
                 organization_scope(client, &config.as_ref().expect("authenticated").session_id)
                     .await?
             };
-            (Some(HybridSelection { keyring, scope }), vec![])
+            let selection = HybridSelection::new(pgp, local.len(), &participants, scope)?;
+            (Some(selection), vec![])
         }
     };
     let mut labels = HashMap::new();
@@ -1138,7 +1287,11 @@ async fn run_inner(
             }
         };
         eprintln!("Profile {} · {scope}", v2::CRYPTO_PROFILE);
-        for holder in &selection.keyring {
+        for holder in &selection.holders {
+            let ExpectedHolder::Pgp(holder) = holder else {
+                eprintln!("  {V2_PASSKEY_LABEL}");
+                continue;
+            };
             let kind = if matches!(holder, Holder::Hybrid { .. }) {
                 "Hybrid"
             } else {
@@ -1151,7 +1304,11 @@ async fn run_inner(
         }
         eprintln!(
             "{}",
-            remaining_pq_shares(threshold, options.classical_holders.len())?
+            remaining_pq_shares(
+                threshold,
+                options.classical_holders.len(),
+                count > certificates.len()
+            )?
         );
     }
     if interactive
@@ -1174,7 +1331,7 @@ async fn run_inner(
                 label: expected_labels.clone().into_iter().collect(),
                 threshold,
                 max,
-                keyring: selection.keyring.clone(),
+                keyring: selection.direct_keyring()?,
                 application_scope: selection.scope.clone(),
                 crypto_profile: v2::CRYPTO_PROFILE.into(),
                 derivation_profile: v2::DERIVATION_PROFILE.into(),
@@ -1322,6 +1479,11 @@ async fn run_inner(
     fs::write(".caution/quorum-bundle.json", &json)
         .with_context(Ctx::new("unable to save proofed bundle"))?;
     output::status("Saved .caution/quorum-bundle.json and .caution/keymaker-pcr-policy.json");
+    if let LoadedBundle::V2(bundle) = &loaded {
+        for line in passkey_holder_lines(&bundle.data().keyring) {
+            output::status(line);
+        }
+    }
     if !output::is_tty_stdout() {
         output::data(&json).with_context(Ctx::new("unable to output bundle"))?;
     }

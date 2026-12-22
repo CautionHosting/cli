@@ -16,7 +16,7 @@ use keymaker_models::generate_quorum::{
 use locksmith::bundle::{LoadedBundle, RecoverySource};
 use sequoia_openpgp::{Cert, parse::Parse};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, time::SystemTime};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
@@ -49,7 +49,14 @@ struct HybridDetails {
     derivation_profile: String,
     minimum_share_transport: String,
     application_key: KeyIdentity,
-    subkeys: Vec<(&'static str, KeyIdentity)>,
+    subkeys: Vec<HybridSubkey>,
+}
+
+struct HybridSubkey {
+    kind: &'static str,
+    key: KeyIdentity,
+    /// Only for passkey holders.
+    service_generation: Option<NonZeroU32>,
 }
 
 impl Inspection {
@@ -74,12 +81,22 @@ impl Inspection {
                 let kind = match holder {
                     Holder::Hybrid { .. } => "Hybrid",
                     Holder::Classical { .. } => "Classical",
-                    Holder::WebAuthn { .. } => "Passkey",
+                    Holder::WebAuthn { .. } => quorum_init::V2_PASSKEY_LABEL,
                 };
-                let key = Key::OpenPGP {
-                    cert: holder.cert().to_owned(),
+                let cert = holder.cert().to_owned();
+                let key = match holder.credential() {
+                    Some(credential) => Key::WebAuthn {
+                        credential: credential.to_vec(),
+                        cert,
+                    },
+                    None => Key::OpenPGP { cert },
                 };
-                (key, (kind, holder.encryption_key().clone()))
+                let subkey = HybridSubkey {
+                    kind,
+                    key: holder.encryption_key().clone(),
+                    service_generation: holder.service_generation(),
+                };
+                (key, subkey)
             })
             .unzip();
         Self {
@@ -306,12 +323,24 @@ fn summary(
             "{name:<width$}  {custody:<method_width$}  {certificate:<17}{count}"
         ));
         if let Some(v2) = &data.v2 {
-            let (kind, key) = &v2.subkeys[index];
-            lines.push(format!("  {kind} subkey {}", selected_key(key, verbose)));
+            let subkey = &v2.subkeys[index];
+            lines.push(format!(
+                "  {} subkey {}",
+                subkey.kind,
+                selected_key(&subkey.key, verbose)
+            ));
+            if let Some(generation) = subkey.service_generation {
+                lines.push(format!(
+                    "  Key-service generation {generation}, as stated in the bundle"
+                ));
+            }
         }
     }
     if passkeys {
         lines.push("Multiple included passkeys still contribute one share per holder.".into());
+        if data.v2.is_some() {
+            lines.push(quorum_init::V2_PASSKEY_UNCHECKED.into());
+        }
     }
     if !names.is_empty() {
         lines.push(

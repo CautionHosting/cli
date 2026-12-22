@@ -420,8 +420,14 @@ supports it, use `caution quorum init --profile hybrid-required --keyring
 holders.asc --threshold 2`. Each hybrid holder needs one live algorithm-35
 storage subkey on a v4 certificate. Declare each classical or card holder with
 `--classical-holder <primary-fingerprint>`. Their count must stay below the
-threshold. V2 does not support passkey holders, and a V2 quorum has at most 64
-holders.
+threshold. A V2 quorum has at most 64 holders.
+
+Hosted V2 creation also accepts `--holder USER=webauthn`, on services that enable
+it. The share of a passkey holder is encrypted post-quantum, and it does not count
+as classical. The passkey only approves the release, with a P-256 signature, which
+is not post-quantum. The CLI checks which positions of a V2 bundle are passkey
+holders, and that they name one key-service generation. The service that creates
+the bundle checks their certificates and passkey credentials.
 
 Use `--keymaker-url` for direct PGP-only creation; `KEYMAKER_URL` also selects
 direct mode, so unset it for hosted creation. WebAuthn and mixed quorums

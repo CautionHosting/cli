@@ -1279,18 +1279,26 @@ fn profile_defaults_to_classical() {
 #[test]
 fn prints_remaining_pq_shares() {
     assert_eq!(
-        remaining_pq_shares(3, 1).unwrap(),
+        remaining_pq_shares(3, 1, false).unwrap(),
         "An attacker who breaks every classical key still needs 2 of the post-quantum shares."
+    );
+    assert_eq!(
+        remaining_pq_shares(3, 1, true).unwrap(),
+        "For stored shares, an attacker who breaks every classical key still needs 2 of the post-quantum shares. Passkey approvals use P-256, which is not post-quantum: an attacker who breaks it could forge an approval."
     );
 }
 
 #[test]
-fn hybrid_preflight_rejects_webauthn_before_discovery() {
+fn hybrid_preflight_accepts_webauthn_below_the_classical_limit() {
     let mut opts = options(vec![Uuid::new_v4()]);
     opts.profile = Profile::HybridRequired;
     opts.holders[0].webauthn = true;
-    let error = opts.prepare().unwrap_err().to_string();
-    assert!(error.contains("WebAuthn"), "{error}");
+    opts.prepare().unwrap();
+    // Passkey holders never raise the number of classical holders that a threshold allows.
+    opts.classical_holders = vec!["11".repeat(20)];
+    assert!(opts.prepare().is_err());
+    opts.threshold = Some(2);
+    opts.prepare().unwrap();
 }
 
 #[test]
@@ -1322,15 +1330,15 @@ fn hybrid_selects_exactly_one_live_subkey_per_holder() {
     let b = hybrid_cert(1);
     let certs = [armor(&a), armor(&b)];
     let classical = [hex::encode(b.fingerprint().as_bytes())];
-    let holders = select_hybrid_holders(&certs, &classical, 2).unwrap();
+    let holders = select_hybrid_holders(&certs, &classical, 2, 0).unwrap();
     assert!(matches!(holders[0], v2::Holder::Hybrid { .. }));
     assert_eq!(holders[0].encryption_key().algorithm(), 35);
     assert!(matches!(holders[1], v2::Holder::Classical { .. }));
     assert_eq!(holders[1].encryption_key().algorithm(), 18);
-    assert!(select_hybrid_holders(&certs, &["aa".repeat(20)], 2).is_err());
+    assert!(select_hybrid_holders(&certs, &["aa".repeat(20)], 2, 0).is_err());
     for count in [0, 2] {
         let bad = hybrid_cert(count);
-        let error = select_hybrid_holders(&[armor(&bad)], &[], 1)
+        let error = select_hybrid_holders(&[armor(&bad)], &[], 1, 0)
             .unwrap_err()
             .to_string();
         for word in [
@@ -1465,26 +1473,25 @@ async fn hybrid_failure_does_not_retry_v1() {
 #[test]
 fn hybrid_response_must_match_scope_profile_and_selected_keys() {
     let certs = [armor(&hybrid_cert(1)), armor(&hybrid_cert(1))];
-    let selection = HybridSelection {
-        keyring: select_hybrid_holders(&certs, &[], 2).unwrap(),
-        scope: ApplicationScope::Organization {
-            organization_id: [3; 16],
-        },
+    let keyring = select_hybrid_holders(&certs, &[], 2, 0).unwrap();
+    let scope = ApplicationScope::Organization {
+        organization_id: [3; 16],
     };
+    let selection = HybridSelection::new(keyring.clone(), 2, &[], scope).unwrap();
     // Exercise the selection comparison separately from Locksmith's proof and packet checks.
     let mut data = v2::GenerateQuorumResponse {
         bundle_id: [1; 16],
         label: Default::default(),
         threshold: 2,
         max: 2,
-        keyring: selection.keyring.clone(),
+        keyring: keyring.clone(),
         application_scope: selection.scope.clone(),
         crypto_profile: v2::CRYPTO_PROFILE.into(),
         derivation_profile: v2::DERIVATION_PROFILE.into(),
         minimum_share_transport: v2::MINIMUM_SHARE_TRANSPORT.into(),
         shardfile: String::new(),
         public_key: String::new(),
-        application_key: selection.keyring[0].encryption_key().clone(),
+        application_key: keyring[0].encryption_key().clone(),
     };
     selection.check(&data).unwrap();
     data.application_scope = ApplicationScope::Standalone;
@@ -1500,7 +1507,7 @@ fn hybrid_response_must_match_scope_profile_and_selected_keys() {
     let Holder::Hybrid { encryption_key, .. } = &mut data.keyring[0] else {
         unreachable!()
     };
-    *encryption_key = selection.keyring[1].encryption_key().clone();
+    *encryption_key = keyring[1].encryption_key().clone();
     assert!(selection.check(&data).is_err());
 }
 
@@ -1520,8 +1527,165 @@ fn classical_holder_needs_one_classical_storage_subkey() {
         &[armor(&card), armor(&hybrid_cert(1))],
         &[hex::encode(fp.as_bytes())],
         2,
+        0,
     )
     .unwrap_err()
     .to_string();
     assert!(error.contains(&fp.to_string()) && error.contains("exactly one live classical"));
+}
+
+#[test]
+fn passkey_slots_match_only_passkey_holders_of_one_generation() {
+    let participant = |key_source| Participant {
+        user_id: Uuid::new_v4(),
+        key_source,
+        pgp_key_id: None,
+        primary_fingerprint: None,
+    };
+    let certs = [armor(&hybrid_cert(1)), armor(&hybrid_cert(1))];
+    let pgp = select_hybrid_holders(&certs, &[], 4, 2).unwrap();
+    let web = |generation: u32| {
+        let holder = &select_hybrid_holders(&[armor(&hybrid_cert(1))], &[], 1, 0).unwrap()[0];
+        Holder::webauthn(
+            vec!["credential".into()],
+            holder.cert().to_owned(),
+            holder.encryption_key().clone(),
+            generation.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    // One local certificate, then a passkey, a registered certificate and a passkey.
+    let participants = ["caution_backed_pgp", "existing_pgp", "caution_backed_pgp"];
+    let selection = HybridSelection::new(
+        pgp.clone(),
+        1,
+        &participants.map(participant),
+        ApplicationScope::Standalone,
+    )
+    .unwrap();
+    let good = [pgp[0].clone(), web(2), pgp[1].clone(), web(2)];
+    assert!(selection.holders_match(&good));
+    let replaced = |position: usize, holder: Holder| {
+        let mut changed = good.clone();
+        changed[position] = holder;
+        changed
+    };
+    for (name, returned) in [
+        ("PGP holder in a passkey slot", replaced(1, pgp[1].clone())),
+        ("passkey in a PGP slot", replaced(2, web(2))),
+        ("another PGP holder", replaced(0, pgp[1].clone())),
+        ("another generation", replaced(3, web(3))),
+    ] {
+        assert!(!selection.holders_match(&returned), "{name}");
+    }
+    assert!(!selection.holders_match(&good[..3]));
+    assert!(!selection.holders_match(&[&good[..], &[web(2)]].concat()));
+    // A direct Keymaker request never carries passkey holders.
+    let error = selection.direct_keyring().unwrap_err().to_string();
+    assert!(error.contains(DIRECT_WEBAUTHN_ERROR), "{error}");
+}
+
+/// The refusal and its cause.
+fn refusal(result: Result<Vec<Holder>, InitError>) -> String {
+    let error = result.unwrap_err();
+    let cause = std::error::Error::source(&error).map(ToString::to_string);
+    format!("{error}: {}", cause.unwrap_or_default())
+}
+
+fn fingerprints(certs: &[Cert]) -> Vec<String> {
+    certs
+        .iter()
+        .map(|cert| hex::encode(cert.fingerprint().as_bytes()))
+        .collect()
+}
+
+#[test]
+fn preflight_beside_passkeys_agrees_with_the_check_of_the_whole_quorum() {
+    let web = |cert: &Cert| {
+        let holder = &select_hybrid_holders(&[armor(cert)], &[], 1, 0).unwrap()[0];
+        let key = holder.encryption_key().clone();
+        let generation = 2.try_into().unwrap();
+        Holder::webauthn(vec!["credential".into()], armor(cert), key, generation).unwrap()
+    };
+    let hybrid: Vec<_> = (0..64).map(|_| hybrid_cert(1)).collect();
+    let classical: Vec<_> = (0..63).map(|_| hybrid_cert(0)).collect();
+    // Numbers of classical, hybrid and passkey holders, and the lowest and highest threshold.
+    for (cards, keys, passkeys, lowest, highest) in [
+        (0, 0, 1, 1, 1),
+        (1, 0, 1, 2, 2),
+        (2, 0, 1, 3, 3),
+        (2, 0, 3, 3, 5),
+        (1, 1, 1, 2, 3),
+        (0, 2, 1, 1, 3),
+        (63, 0, 1, 64, 64),
+        (0, 1, 63, 1, 64),
+        (62, 1, 1, 63, 64),
+    ] {
+        let pgp = [&classical[..cards], &hybrid[..keys]].concat();
+        let certs: Vec<_> = pgp.iter().map(armor).collect();
+        let declared = fingerprints(&classical[..cards]);
+        let webs: Vec<_> = hybrid[keys..].iter().take(passkeys).map(web).collect();
+        assert_eq!(webs.len(), passkeys);
+        let total = cards + keys + passkeys;
+        for threshold in [0, lowest - 1, lowest, highest, highest + 1, highest + 2] {
+            let accepted = (lowest..=highest).contains(&threshold);
+            let name = format!("{threshold} of {cards}+{keys}+{passkeys}");
+            let result = select_hybrid_holders(&certs, &declared, threshold, passkeys);
+            assert_eq!(result.is_ok(), accepted, "{name}");
+            let Ok(holders) = result else { continue };
+            // Only the PGP holders come back.
+            assert_eq!(holders.len(), pgp.len(), "{name}");
+            for (holder, cert) in holders.iter().zip(&certs) {
+                assert_eq!(holder.cert(), cert, "{name}");
+            }
+            let whole = [holders, webs.clone()].concat();
+            v2::openpgp::validate_holders(threshold, total as u8, &whole, SystemTime::now())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn classical_holders_beside_passkeys_are_checked_like_the_whole_quorum() {
+    use sequoia_openpgp::{cert::prelude::SubkeyBuilder, types::KeyFlags};
+    // Each has its own live subkey, and an expired one with the same key as the other's. The
+    // check of the whole quorum ignores expired subkeys.
+    let expired = recipients::shared_recipient(None, true, false);
+    let certs: Vec<_> = expired
+        .iter()
+        .map(|text| Cert::from_bytes(text.as_bytes()).unwrap())
+        .collect();
+    select_hybrid_holders(&expired, &fingerprints(&certs), 3, 1).unwrap();
+
+    let donor = hybrid_cert(0);
+    let policy = StandardPolicy::new();
+    let shared = donor
+        .keys()
+        .with_policy(&policy, None)
+        .for_signing()
+        .secret()
+        .next()
+        .unwrap()
+        .key()
+        .clone();
+    let certs = [hybrid_cert(0), hybrid_cert(0)].map(|cert| {
+        SubkeyBuilder::new(
+            cert.with_policy(&policy, None).unwrap(),
+            shared
+                .clone()
+                .parts_into_secret()
+                .unwrap()
+                .role_into_subordinate(),
+            KeyFlags::empty().set_signing(),
+        )
+        .unwrap()
+        .attach_cert()
+        .unwrap()
+    });
+    let armored = certs.each_ref().map(armor);
+    let error = refusal(select_hybrid_holders(&armored, &fingerprints(&certs), 3, 1));
+    assert!(
+        error.contains("holders must not share a signing key"),
+        "{error}"
+    );
 }

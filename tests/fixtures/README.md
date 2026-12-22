@@ -22,6 +22,18 @@ this repository.
 The proof is the V2 nonce accepted only in the explicitly enabled unsafe test
 configuration. It is not attestation evidence.
 
+`v2-passkey-bundle.json` is a synthetic 2-of-3 organization bundle with one passkey
+holder (key-service generation 2), one hybrid PGP holder and one classical PGP
+holder. The certificates are generated for the fixture and only their public parts
+are included. The passkey holder's certificate has no key-service certification
+and its credentials are placeholder strings, because the CLI does not read them.
+The application certificate is the one in `v2-bundle.json`, and the proof has the
+same limits. To write a new one, run
+
+```sh
+cargo test --locked --test hybrid_bundle write_v2_passkey_fixture -- --ignored --exact
+```
+
 To check a pre-M2 CLI built from `523ff12`, run
 
 ```sh

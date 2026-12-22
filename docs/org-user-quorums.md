@@ -15,6 +15,10 @@ caution quorum init --holder alice=external-pgp --holder bob=webauthn \
   --threshold 2
 ```
 
+For a post-quantum V2 bundle, add `--profile hybrid-required`. Services that enable
+it also accept passkey holders in V2 bundles. Their shares are encrypted
+post-quantum, and they do not count as classical holders.
+
 Use organization usernames or UUIDs for holder selection. Repeat `--holder`
 once per person. To update scripts that used `--from-org-users` or
 `--caution-backed`, specify `=external-pgp` or `=webauthn` for each holder as

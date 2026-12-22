@@ -8,6 +8,12 @@ use tokio::process::Command;
 
 const V2: &str = include_str!("fixtures/v2-bundle.json");
 
+#[path = "support/hybrid.rs"]
+mod hybrid;
+#[path = "support/passkey_bundle.rs"]
+#[cfg_attr(not(feature = "e2e-testing-unsafe"), allow(dead_code))]
+mod passkey_bundle;
+
 fn project() -> tempfile::TempDir {
     let work = tempfile::tempdir().unwrap();
     let dir = work.path().join(".caution");
@@ -315,6 +321,7 @@ async fn unverified_v2_inspection_is_display_only() {
     assert!(text.contains("UNVERIFIED") && text.contains("hybrid-openpgp-v1"));
     assert!(text.contains("Hybrid subkey") && text.contains("Classical subkey"));
     assert!(text.contains("Bundle hash:") && !text.contains("Proof verified"));
+    assert!(!text.contains("does not check"), "{text}");
     assert!(!inspect().output().await.unwrap().status.success());
     assert_eq!(fs::read_to_string(path).unwrap(), envelope.to_string());
 }
@@ -776,4 +783,494 @@ mod pinning {
         run(dir, URL, INSPECT, None, false).await;
         run(dir, "http://127.0.0.1:2", INSPECT, None, true).await;
     }
+}
+
+/// Bundles with passkey holders, created against a mock Platform.
+mod passkey_creation {
+    use super::{hybrid::hybrid_cert, passkey_bundle::*, *};
+    use axum::{http::StatusCode, routing::post};
+    use sequoia_openpgp::Cert;
+    use std::{
+        process::Output,
+        sync::{Arc, Mutex},
+    };
+
+    fn passkey_member(name: &str) -> serde_json::Value {
+        json!({"user_id": uuid::Uuid::new_v4(), "username": name, "pgp_keys": [],
+            "webauthn_credentials": 2, "webauthn_uv_credentials": 1})
+    }
+
+    fn pgp_member(name: &str, cert: &Cert) -> serde_json::Value {
+        json!({"user_id": uuid::Uuid::new_v4(), "username": name, "pgp_keys": [{
+                "id": uuid::Uuid::new_v4(), "fingerprint": cert.fingerprint().to_hex(),
+                "public_key": armor(cert)}],
+            "webauthn_credentials": 0, "webauthn_uv_credentials": 0})
+    }
+
+    struct Run {
+        work: tempfile::TempDir,
+        output: Output,
+        /// Bodies of the requests to generate a bundle, on the Platform or on a direct Keymaker.
+        requests: Vec<serde_json::Value>,
+    }
+
+    impl Run {
+        fn stderr(&self) -> String {
+            String::from_utf8_lossy(&self.output.stderr).into_owned()
+        }
+        fn saved(&self) -> Option<String> {
+            fs::read_to_string(self.work.path().join(".caution/quorum-bundle.json")).ok()
+        }
+    }
+
+    /// `quorum init --profile hybrid-required` with these arguments. `DIRECT` stands for the
+    /// mock's own URL.
+    async fn init(
+        members: &[serde_json::Value],
+        args: &[&str],
+        (status, answer): (StatusCode, serde_json::Value),
+    ) -> Run {
+        let work = project();
+        fs::remove_file(work.path().join(".caution/quorum-bundle.json")).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let members = json!(members);
+        let generate = || {
+            let (requests, answer) = (requests.clone(), answer.clone());
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                requests.lock().unwrap().push(body);
+                (status, Json(answer))
+            })
+        };
+        let app = Router::new()
+            .route(
+                "/api/access-tokens/me",
+                get(|| async {
+                    Json(json!({"organization_id": uuid::Uuid::from_bytes(ORGANIZATION)}))
+                }),
+            )
+            .route(
+                "/api/quorum-bundles/participants",
+                get(move || async move { Json(members) }),
+            )
+            .route("/api/quorum-bundles/from-org-users", generate())
+            .route("/generate_quorum", generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let output = command(Path::new(env!("CARGO_BIN_EXE_caution")), work.path(), &url)
+            .env("CAUTION_NO_UPDATE_CHECK", "1")
+            .env("CAUTION_UNSAFE_KEY_SERVICE_E2E", "1")
+            .args(["quorum", "init", "--profile", "hybrid-required"])
+            .args(
+                args.iter()
+                    .map(|arg| if *arg == "DIRECT" { &url } else { *arg }),
+            )
+            .output()
+            .await
+            .unwrap();
+        server.abort();
+        let requests = requests.lock().unwrap().clone();
+        Run {
+            work,
+            output,
+            requests,
+        }
+    }
+
+    #[tokio::test]
+    async fn platform_refusal_reaches_the_user_unchanged() {
+        let text = "post-quantum bundles with passkey holders are not enabled on this platform";
+        let run = init(
+            &[passkey_member("alice")],
+            &["--holder", "alice=webauthn"],
+            (StatusCode::FORBIDDEN, json!({"error": text})),
+        )
+        .await;
+        let stderr = run.stderr();
+        assert!(!run.output.status.success());
+        assert!(
+            stderr.contains("HTTP 403") && stderr.contains(text),
+            "{stderr}"
+        );
+        assert_eq!(run.requests.len(), 1);
+        let body = &run.requests[0];
+        assert_eq!(body["profile"], "hybrid_required");
+        assert_eq!(body["allow_caution_backed_keys"], true);
+        assert_eq!(body["participants"][0]["key_source"], "caution_backed_pgp");
+        assert_eq!(body["pgp_certificates"], json!([]));
+        assert!(body.get("classical_holders").is_none());
+        assert_eq!(run.saved(), None);
+    }
+
+    #[tokio::test]
+    async fn direct_keymaker_refuses_passkey_holders() {
+        let cert = hybrid_cert(1);
+        let run = init(
+            &[passkey_member("alice"), pgp_member("bob", &cert)],
+            &[
+                "--holder",
+                "bob=external-pgp",
+                "--holder",
+                "alice=webauthn",
+                "--keymaker-url",
+                "DIRECT",
+                "--no-upload",
+            ],
+            (StatusCode::OK, json!({})),
+        )
+        .await;
+        let stderr = run.stderr();
+        assert!(!run.output.status.success());
+        assert!(
+            stderr.contains("WebAuthn holders require hosted Keymaker."),
+            "{stderr}"
+        );
+        assert!(run.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_counts_the_whole_quorum() {
+        let card = hybrid_cert(0);
+        let card_fp = card.fingerprint().to_hex();
+        let hybrid = hybrid_cert(1);
+        let members = [
+            pgp_member("alice", &card),
+            pgp_member("bob", &hybrid),
+            pgp_member("erin", &hybrid),
+            passkey_member("carol"),
+            passkey_member("dave"),
+        ];
+        let card_and_passkeys = [
+            "--holder",
+            "alice=external-pgp",
+            "--holder",
+            "carol=webauthn",
+            "--holder",
+            "dave=webauthn",
+            "--classical-holder",
+            &card_fp,
+        ];
+        let twice = [
+            "--holder",
+            "bob=external-pgp",
+            "--holder",
+            "carol=webauthn",
+            "--holder",
+            "erin=external-pgp",
+        ];
+        for (holders, threshold, expected) in [
+            (
+                &card_and_passkeys[..],
+                "1",
+                Some("classical holder count 1 must be less than threshold 1"),
+            ),
+            (&card_and_passkeys[..], "2", None),
+            (&card_and_passkeys[..], "3", None),
+            (
+                &card_and_passkeys[..],
+                "4",
+                Some("Set --threshold between 1 and 3"),
+            ),
+            (&twice[..], "3", Some("duplicate holder certificate")),
+        ] {
+            let mut args = holders.to_vec();
+            args.extend(["--threshold", threshold]);
+            let answer = (StatusCode::FORBIDDEN, json!({"error": "stop here"}));
+            let run = init(&members, &args, answer).await;
+            let stderr = run.stderr();
+            assert!(!run.output.status.success());
+            assert_eq!(
+                run.requests.len(),
+                usize::from(expected.is_none()),
+                "{stderr}"
+            );
+            assert!(stderr.contains(expected.unwrap_or("stop here")), "{stderr}");
+        }
+    }
+
+    #[cfg(feature = "e2e-testing-unsafe")]
+    mod verified {
+        use super::*;
+        use keymaker_models::generate_quorum::v2::{ApplicationScope, Holder};
+
+        const PASSKEY: &str = "Passkey (post-quantum share)";
+        const APPROVALS: &str = "Passkey approvals use P-256, which is not post-quantum: an attacker who breaks it could forge an approval.";
+
+        fn stored(
+            data: keymaker_models::generate_quorum::v2::GenerateQuorumResponse,
+        ) -> (StatusCode, serde_json::Value) {
+            let answer = json!({"id": "stored-id", "data": proofed(data)});
+            (StatusCode::OK, answer)
+        }
+
+        #[tokio::test]
+        async fn passkey_only_bundle_is_created_and_inspected() {
+            let data = bundle(
+                vec![passkey(&hybrid_cert(1), 2), passkey(&hybrid_cert(1), 2)],
+                2,
+            );
+            let run = init(
+                &[passkey_member("alice"), passkey_member("bob")],
+                &[
+                    "--holder",
+                    "alice=webauthn",
+                    "--holder",
+                    "bob=webauthn",
+                    "--threshold",
+                    "2",
+                ],
+                stored(data),
+            )
+            .await;
+            let stderr = run.stderr();
+            assert!(run.output.status.success(), "{stderr}");
+            // Once per holder in the plan, and once per holder in the created bundle.
+            assert_eq!(stderr.matches(PASSKEY).count(), 4, "{stderr}");
+            assert!(!stderr.contains("Classical"), "{stderr}");
+            assert!(
+                stderr.contains("For stored shares, an attacker who breaks every classical key still needs 2 of the post-quantum shares."),
+                "{stderr}"
+            );
+            assert!(stderr.contains(APPROVALS), "{stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "Key-service generation 2, as stated in the bundle. {UNCHECKED}"
+                )),
+                "{stderr}"
+            );
+            assert!(run.saved().unwrap().contains("service_generation"));
+
+            let inspect = command(
+                Path::new(env!("CARGO_BIN_EXE_caution")),
+                run.work.path(),
+                "http://127.0.0.1:1",
+            )
+            .env("CAUTION_UNSAFE_KEY_SERVICE_E2E", "1")
+            .args(["quorum", "inspect"])
+            .output()
+            .await
+            .unwrap();
+            let text = String::from_utf8_lossy(&inspect.stderr);
+            assert!(inspect.status.success(), "{text}");
+            assert!(text.contains("2 of 2 holders · 2 Passkey"), "{text}");
+            assert!(!text.contains("Classical"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn mixed_bundle_keeps_the_requested_order() {
+            let (hybrid, card) = (hybrid_cert(1), hybrid_cert(0));
+            let card_fp = card.fingerprint().to_hex();
+            let data = bundle(
+                vec![pgp(&card), passkey(&hybrid_cert(1), 7), pgp(&hybrid)],
+                2,
+            );
+            let run = init(
+                &[
+                    pgp_member("alice", &hybrid),
+                    passkey_member("bob"),
+                    pgp_member("carol", &card),
+                ],
+                &[
+                    "--holder",
+                    "carol=external-pgp",
+                    "--holder",
+                    "bob=webauthn",
+                    "--holder",
+                    "alice=external-pgp",
+                    "--threshold",
+                    "2",
+                    "--classical-holder",
+                    &card_fp,
+                ],
+                stored(data),
+            )
+            .await;
+            let stderr = run.stderr();
+            assert!(run.output.status.success(), "{stderr}");
+            assert_eq!(stderr.matches(PASSKEY).count(), 2, "{stderr}");
+            assert_eq!(
+                stderr.matches("Classical storage subkey").count(),
+                1,
+                "{stderr}"
+            );
+            assert_eq!(
+                stderr.matches("Hybrid storage subkey").count(),
+                1,
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("For stored shares, an attacker who breaks every classical key still needs 1 of the post-quantum shares."),
+                "{stderr}"
+            );
+            assert!(stderr.contains(APPROVALS), "{stderr}");
+            assert!(stderr.contains("Key-service generation 7"), "{stderr}");
+        }
+
+        /// The Platform's answer is proofed, but it is not the quorum that was asked for.
+        #[tokio::test]
+        async fn a_different_quorum_is_refused() {
+            let alice = hybrid_cert(1);
+            let other = hybrid_cert(1);
+            let web = || passkey(&hybrid_cert(1), 2);
+            let good = || vec![pgp(&alice), web(), web()];
+            let scoped = |scope| {
+                let mut data = bundle(good(), 2);
+                data.application_scope = scope;
+                data
+            };
+            for (name, data, accepted) in [
+                ("as requested", bundle(good(), 2), true),
+                (
+                    "PGP holder instead of a passkey",
+                    bundle(vec![pgp(&alice), pgp(&other), web()], 2),
+                    false,
+                ),
+                (
+                    "passkey instead of the PGP holder",
+                    bundle(vec![web(), web(), web()], 2),
+                    false,
+                ),
+                (
+                    "PGP certificate as a passkey",
+                    bundle(vec![passkey(&alice, 2), web(), web()], 2),
+                    false,
+                ),
+                (
+                    "another PGP holder",
+                    bundle(vec![pgp(&other), web(), web()], 2),
+                    false,
+                ),
+                (
+                    "another order",
+                    bundle(vec![web(), pgp(&alice), web()], 2),
+                    false,
+                ),
+                (
+                    "two generations",
+                    bundle(vec![pgp(&alice), web(), passkey(&other, 3)], 2),
+                    false,
+                ),
+                ("another threshold", bundle(good(), 3), false),
+                ("fewer holders", bundle(vec![pgp(&alice), web()], 2), false),
+                (
+                    "more holders",
+                    bundle(vec![pgp(&alice), web(), web(), web()], 2),
+                    false,
+                ),
+                ("standalone", scoped(ApplicationScope::Standalone), false),
+                (
+                    "another organization",
+                    scoped(ApplicationScope::Organization {
+                        organization_id: [4; 16],
+                    }),
+                    false,
+                ),
+            ] {
+                assert!(
+                    data.keyring
+                        .iter()
+                        .any(|h| matches!(h, Holder::WebAuthn { .. }))
+                );
+                let run = init(
+                    &[
+                        pgp_member("alice", &alice),
+                        passkey_member("bob"),
+                        passkey_member("carol"),
+                    ],
+                    &[
+                        "--holder",
+                        "alice=external-pgp",
+                        "--holder",
+                        "bob=webauthn",
+                        "--holder",
+                        "carol=webauthn",
+                        "--threshold",
+                        "2",
+                    ],
+                    stored(data),
+                )
+                .await;
+                let stderr = run.stderr();
+                assert_eq!(run.output.status.success(), accepted, "{name}: {stderr}");
+                assert_eq!(run.saved().is_some(), accepted, "{name}: {stderr}");
+                assert_eq!(
+                    stderr.contains("differ from selection")
+                        || stderr.contains("does not match the requested quorum"),
+                    !accepted,
+                    "{name}: {stderr}"
+                );
+                assert_eq!(
+                    stderr.contains("Platform stored bundle stored-id, but this CLI rejected it"),
+                    !accepted,
+                    "{name}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+const UNCHECKED: &str = "This CLI does not check the key-service generation, that the key service issued the passkey holders' certificates, or whose passkey credentials the bundle lists.";
+const V2_PASSKEY: &str = include_str!("fixtures/v2-passkey-bundle.json");
+
+/// Writes `fixtures/v2-passkey-bundle.json`; see `fixtures/README.md`.
+#[test]
+#[ignore = "regenerates a fixture"]
+fn write_v2_passkey_fixture() {
+    use passkey_bundle::*;
+    let holders = vec![
+        passkey(&hybrid::hybrid_cert(1), 2),
+        pgp(&hybrid::hybrid_cert(1)),
+        pgp(&hybrid::hybrid_cert(0)),
+    ];
+    let text = serde_json::to_string_pretty(&proofed(bundle(holders, 2))).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2-passkey-bundle.json");
+    fs::write(path, text + "\n").unwrap();
+}
+
+#[tokio::test]
+async fn inspection_lists_v2_passkey_holders() {
+    let work = project();
+    fs::write(work.path().join(".caution/quorum-bundle.json"), V2_PASSKEY).unwrap();
+    let output = command(
+        Path::new(env!("CARGO_BIN_EXE_caution")),
+        work.path(),
+        "http://127.0.0.1:1",
+    )
+    .args(["quorum", "inspect", "--unverified"])
+    .output()
+    .await
+    .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("2 of 3 holders · 2 External PGP · 1 Passkey"),
+        "{text}"
+    );
+    let lines: Vec<_> = text.lines().collect();
+    let row = lines
+        .iter()
+        .position(|line| line.starts_with("Holder 1"))
+        .unwrap();
+    // The number of credentials, never the credentials.
+    assert!(
+        lines[row].contains("Passkey") && lines[row].ends_with("  2"),
+        "{text}"
+    );
+    assert!(
+        lines[row + 1].contains("Passkey (post-quantum share) subkey"),
+        "{text}"
+    );
+    assert!(lines[row + 1].contains("algorithm 35"), "{text}");
+    assert!(
+        lines[row + 2].contains("Key-service generation 2, as stated in the bundle"),
+        "{text}"
+    );
+    assert!(
+        lines[row + 3].starts_with("Holder 2") && lines[row + 4].contains("Hybrid subkey"),
+        "{text}"
+    );
+    assert!(lines[row + 6].contains("Classical subkey"), "{text}");
+    assert_eq!(text.matches("Classical").count(), 1, "{text}");
+    assert_eq!(text.matches(UNCHECKED).count(), 1, "{text}");
+    assert!(!text.contains("synthetic credential"), "{text}");
 }
