@@ -207,6 +207,42 @@ async fn hybrid_64_and_classical_65_reach_threshold_validation() {
     }
 }
 
+#[tokio::test]
+async fn a_refused_bundle_id_is_escaped() {
+    use axum::routing::post;
+    let work = project();
+    let fixture: serde_json::Value = serde_json::from_str(V2).unwrap();
+    let cert = fixture["data"]["keyring"][1]["Classical"]["cert"]
+        .as_str()
+        .unwrap();
+    fs::write(work.path().join("holders.asc"), cert).unwrap();
+    // The proof is not evidence, so this CLI rejects what the Platform says it stored.
+    let answer = json!({"id": "stored\u{1b}[2J\r\nid", "data": fixture});
+    let app = Router::new().route(
+        "/api/quorum-bundles/from-org-users",
+        post(move || async move { Json(answer) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = command(Path::new(env!("CARGO_BIN_EXE_caution")), work.path(), &url)
+        .env("CAUTION_NO_UPDATE_CHECK", "1")
+        .args(["quorum", "init", "--keyring", "holders.asc"])
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(
+        stderr.contains(
+            r"Platform stored bundle stored\u{1b}[2J\u{d}\u{a}id, but this CLI rejected it;"
+        ),
+        "{stderr}"
+    );
+}
+
 // The pre-M2 binary calls the group "secret". Its send-shard path needs an
 // application lookup before it reads the bundle. No destination is contacted.
 #[tokio::test]

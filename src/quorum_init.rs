@@ -1309,7 +1309,8 @@ async fn run_inner(
     let loaded = verified.inspect_err(|_| {
         if let Some(id) = &stored_id {
             output::status(format!(
-                "Platform stored bundle {id}, but this CLI rejected it; delete it in the dashboard before retrying."
+                "Platform stored bundle {}, but this CLI rejected it; delete it in the dashboard before retrying.",
+                crate::share_release::terminal_label(id)
             ));
         }
     })?;
