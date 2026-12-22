@@ -74,6 +74,7 @@ impl Inspection {
                 let kind = match holder {
                     Holder::Hybrid { .. } => "Hybrid",
                     Holder::Classical { .. } => "Classical",
+                    Holder::WebAuthn { .. } => "Passkey",
                 };
                 let key = Key::OpenPGP {
                     cert: holder.cert().to_owned(),

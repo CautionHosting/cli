@@ -843,7 +843,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "authenticator",
  "axum",
@@ -1724,7 +1724,7 @@ dependencies = [
 [[package]]
 name = "enclave-builder"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/enclave-builder.git?rev=f903c8ad37b529c4d16ac16af01198ad14577e01#f903c8ad37b529c4d16ac16af01198ad14577e01"
+source = "git+https://git.caution.co/public/enclave-builder.git?rev=9db447732ca1d9a12db2a5b12649e7d7f891bb79#9db447732ca1d9a12db2a5b12649e7d7f891bb79"
 dependencies = [
  "base64 0.22.1",
  "bollard",
@@ -2747,12 +2747,12 @@ dependencies = [
 [[package]]
 name = "keyfork-bug"
 version = "0.1.1"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 
 [[package]]
 name = "keyfork-crossterm-ioctl-shim"
 version = "0.1.1"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "libc",
 ]
@@ -2760,7 +2760,7 @@ dependencies = [
 [[package]]
 name = "keyfork-derive-openpgp"
 version = "0.2.2"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "anyhow",
  "dterror 0.3.0",
@@ -2780,7 +2780,7 @@ dependencies = [
 [[package]]
 name = "keyfork-derive-path-data"
 version = "0.1.3"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "keyfork-derive-util",
  "once_cell",
@@ -2789,7 +2789,7 @@ dependencies = [
 [[package]]
 name = "keyfork-derive-util"
 version = "0.2.3"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "digest 0.10.7",
  "ed25519-dalek",
@@ -2806,7 +2806,7 @@ dependencies = [
 [[package]]
 name = "keyfork-frame"
 version = "0.1.1"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "sha2",
  "thiserror 1.0.69",
@@ -2816,7 +2816,7 @@ dependencies = [
 [[package]]
 name = "keyfork-mnemonic"
 version = "0.4.2"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "hmac",
  "keyfork-bug",
@@ -2827,7 +2827,7 @@ dependencies = [
 [[package]]
 name = "keyfork-openpgp-card-sequoia"
 version = "0.2.2"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "anyhow",
  "card-backend",
@@ -2843,7 +2843,7 @@ dependencies = [
 [[package]]
 name = "keyfork-openpgp-util"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "anyhow",
  "card-backend",
@@ -2859,7 +2859,7 @@ dependencies = [
 [[package]]
 name = "keyfork-prompt"
 version = "0.2.6"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "crossterm",
  "keyfork-bug",
@@ -2871,7 +2871,7 @@ dependencies = [
 [[package]]
 name = "keyfork-shard"
 version = "0.4.2"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2894,7 +2894,7 @@ dependencies = [
 [[package]]
 name = "keyforkd"
 version = "0.1.6"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "keyfork-bug",
  "keyfork-derive-path-data",
@@ -2916,7 +2916,7 @@ dependencies = [
 [[package]]
 name = "keyforkd-client"
 version = "0.2.2"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "ed25519-dalek",
  "keyfork-derive-util",
@@ -2930,7 +2930,7 @@ dependencies = [
 [[package]]
 name = "keyforkd-models"
 version = "0.2.0"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 dependencies = [
  "keyfork-derive-util",
  "serde",
@@ -2940,7 +2940,7 @@ dependencies = [
 [[package]]
 name = "keymaker-models"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/locksmith.git?rev=614d831b95062904ebe8443bab9281d572133153#614d831b95062904ebe8443bab9281d572133153"
+source = "git+https://git.caution.co/public/locksmith.git?rev=eda92788930b35a9e9c98eae6230114bb3ff14b5#eda92788930b35a9e9c98eae6230114bb3ff14b5"
 dependencies = [
  "anyhow",
  "hex",
@@ -3101,7 +3101,7 @@ dependencies = [
 [[package]]
 name = "locksmith"
 version = "0.1.0"
-source = "git+https://git.caution.co/public/locksmith.git?rev=614d831b95062904ebe8443bab9281d572133153#614d831b95062904ebe8443bab9281d572133153"
+source = "git+https://git.caution.co/public/locksmith.git?rev=eda92788930b35a9e9c98eae6230114bb3ff14b5#eda92788930b35a9e9c98eae6230114bb3ff14b5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4958,7 +4958,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 [[package]]
 name = "smex"
 version = "0.1.1"
-source = "git+https://git.caution.co/public/keyfork.git?rev=7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c#7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c"
+source = "git+https://git.caution.co/public/keyfork.git?rev=52fc9c41fef6912ee28f85e0e179e7330956ac04#52fc9c41fef6912ee28f85e0e179e7330956ac04"
 
 [[package]]
 name = "smex"

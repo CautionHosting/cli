@@ -3,7 +3,7 @@
 
 [package]
 name = "cli"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 
 [package.metadata.caution]
@@ -35,7 +35,7 @@ url = "2"
 
 # Internal dependencies
 # Public source revision reviewed alongside the platform submodule pin.
-enclave-builder = { git = "https://git.caution.co/public/enclave-builder.git", rev = "f903c8ad37b529c4d16ac16af01198ad14577e01" }
+enclave-builder = { git = "https://git.caution.co/public/enclave-builder.git", rev = "9db447732ca1d9a12db2a5b12649e7d7f891bb79" }
 
 # CLI-specific dependencies
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -54,8 +54,8 @@ bootproof-sdk = { git = "https://git.caution.co/public/bootproof.git", rev = "25
 coset = { version = "0.3", features = ["std"] }
 
 # Locksmith (shard sending)
-locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "614d831b95062904ebe8443bab9281d572133153" }
-keymaker-models = { features = ["openpgp"], git = "https://git.caution.co/public/locksmith.git", rev = "614d831b95062904ebe8443bab9281d572133153" }
+locksmith = { git = "https://git.caution.co/public/locksmith.git", rev = "eda92788930b35a9e9c98eae6230114bb3ff14b5" }
+keymaker-models = { features = ["openpgp"], git = "https://git.caution.co/public/locksmith.git", rev = "eda92788930b35a9e9c98eae6230114bb3ff14b5" }
 sequoia-openpgp = { version = "2.5.1", default-features = false, features = ["crypto-openssl", "compression"] }
 # Expose the linked header version to build.rs on all targets.
 openssl-sys = "0.9"
@@ -89,18 +89,18 @@ keyfork-shard = { version = "0.4", registry = "distrust", default-features = fal
 
 # until the Keyfork release (K3)
 [patch.distrust]
-keyfork-bug = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-crossterm-ioctl-shim = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-derive-openpgp = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-derive-path-data = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-derive-util = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-frame = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-mnemonic = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-openpgp-card-sequoia = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-openpgp-util = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-prompt = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyfork-shard = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyforkd = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyforkd-client = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-keyforkd-models = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
-smex = { git = "https://git.caution.co/public/keyfork.git", rev = "7947570e086fcba6d8c3d2ea37adb9a2ee4bbe3c" }
+keyfork-bug = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-crossterm-ioctl-shim = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-derive-openpgp = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-derive-path-data = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-derive-util = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-frame = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-mnemonic = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-openpgp-card-sequoia = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-openpgp-util = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-prompt = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyfork-shard = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyforkd = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyforkd-client = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+keyforkd-models = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
+smex = { git = "https://git.caution.co/public/keyfork.git", rev = "52fc9c41fef6912ee28f85e0e179e7330956ac04" }
