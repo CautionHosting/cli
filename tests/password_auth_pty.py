@@ -13,7 +13,7 @@ import time
 binary = os.path.abspath(sys.argv[1])
 driver = "auth::password::tests::terminal_driver"
 secret = b"unique account phrase"
-scenarios = ("register", "login", "legacy", "mismatch", "ctrl_c", "eof", "recovery")
+scenarios = ("register", "login", "legacy", "mismatch", "ctrl_c", "eof", "recovery", "mutation", "register_sigint", "confirm_sigint", "login_sigint", "mutation_sigint", "recovery_sigint")
 
 for scenario in scenarios:
     stdout_read, stdout_write = os.pipe()
@@ -41,18 +41,35 @@ for scenario in scenarios:
                 if not chunk:
                     break
                 output.extend(chunk)
-            first = b"Account password: " if scenario != "login" and scenario != "legacy" else b"leave blank if not enrolled): "
-            if scenario == "recovery" and prompts == 0 and b"Type 'saved'" in output:
-                os.write(fd, b"saved\n")
+            if scenario.startswith("login") or scenario == "legacy":
+                first = b"leave blank if not enrolled): "
+            elif scenario.startswith("mutation"):
+                first = b"Account password (not your key PIN): "
+            else:
+                first = b"Account password: "
+            if scenario.startswith("recovery") and prompts == 0 and b"Type 'saved'" in output:
+                if scenario.endswith("_sigint"):
+                    os.kill(pid, signal.SIGINT)
+                else:
+                    os.write(fd, b"saved\n")
                 prompts += 1
-            if scenario != "recovery" and prompts == 0 and first in output:
+            if not scenario.startswith("recovery") and prompts == 0 and first in output:
                 assert not termios.tcgetattr(fd)[3] & termios.ECHO, output
-                typed = {"legacy": b"\n", "ctrl_c": b"private\x03", "eof": b"\x04"}.get(scenario, secret + b"\n")
-                os.write(fd, typed)
+                if scenario.endswith("_sigint") and scenario != "confirm_sigint":
+                    os.write(fd, b"private")
+                    # A real process signal, not a typed control character.
+                    os.kill(pid, signal.SIGINT)
+                else:
+                    typed = {"legacy": b"\n", "ctrl_c": b"private\x03", "eof": b"\x04"}.get(scenario, secret + b"\n")
+                    os.write(fd, typed)
                 prompts += 1
             if prompts == 1 and b"Confirm account password: " in output:
                 assert not termios.tcgetattr(fd)[3] & termios.ECHO, output
-                os.write(fd, b"different phrase\n" if scenario == "mismatch" else secret + b"\n")
+                if scenario == "confirm_sigint":
+                    os.write(fd, b"private")
+                    os.kill(pid, signal.SIGINT)
+                else:
+                    os.write(fd, b"different phrase\n" if scenario == "mismatch" else secret + b"\n")
                 prompts += 1
         else:
             raise AssertionError("password input hung: " + scenario)
@@ -61,14 +78,14 @@ for scenario in scenarios:
         pid = None
         stdout = os.read(stdout_read, 65536)
         assert secret not in stdout and b"ab12-34cd" not in stdout, stdout
-        if scenario == "recovery":
+        if scenario.startswith("recovery"):
             assert output.count(b"ab12-34cd") == 1, output
-        success = scenario in ("register", "login", "legacy", "recovery")
+        success = scenario in ("register", "login", "legacy", "recovery", "mutation")
         assert os.waitstatus_to_exitcode(status) == (0 if success else 1), output
         assert b"terminal restored" in output, output
         assert secret not in output and b"different phrase" not in output and b"private" not in output, output
         assert original == restored, "terminal attributes not restored: " + scenario
-        assert prompts == (2 if scenario in ("register", "mismatch") else 1), output
+        assert prompts == (2 if scenario in ("register", "mismatch", "confirm_sigint") else 1), output
         print(scenario + ": no echo, correct outcome, terminal restored")
     finally:
         if pid is not None:
@@ -79,7 +96,7 @@ for scenario in scenarios:
         os.close(stdout_read)
 
 # Refuse both fully headless calls and interactive stdin with redirected stderr.
-for scenario in ("register", "recovery"):
+for scenario in ("register", "recovery", "mutation"):
     for tty_stdin in (False, True):
         master, slave = pty.openpty()
         try:

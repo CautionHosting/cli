@@ -39,6 +39,43 @@ new login after correcting the password or waiting for any account protection
 limit. CLI recovery-code login and password-management commands are not included,
 use the dashboard for these operations.
 
+## SSH and PGP key changes
+
+`caution ssh-keys add`, `ssh-keys remove`, `pgp-keys add`, and `pgp-keys remove`
+check `GET /password/status` using the current live user session before starting
+a native or QR signing challenge. Enrolled accounts receive a hidden account
+password prompt. This is not the security-key PIN. The prompt requires terminal
+stdin and stderr and refuses blank input. Key validation, duplicate checks and
+key lookup still happen before this step, so invalid or already-added keys do
+not consume a signing challenge or password attempt.
+
+The final key mutation alone carries `X-Account-Password`, standard Base64 of
+the exact UTF-8 input, including spaces. The gateway handles NFC normalization.
+Use HTTPS for the gateway. The password is not part of the signed body, body
+hash, native challenge, QR approval data, URL, CLI arguments, environment, session
+config, or verbose diagnostics. Effective URLs must retain the intended key
+path, so fingerprint URL normalization cannot move the header to another route.
+Password-bearing mutations never follow redirects or automatically retry. A
+wrong password, expired session, backoff or other rejection requires starting
+the command again with a fresh signature.
+
+A status response with `enabled: false` preserves passkey-only behavior for
+unenrolled accounts. HTTP 404 from the status endpoint preserves compatibility
+with older gateways that do not implement it. All other status/authentication
+failures, redirects, invalid JSON and missing/non-boolean `enabled` values stop
+before password collection or signing. Organization access-token authentication
+retains its existing behavior without a user-session preflight or account
+password. The gateway continues to enforce token permissions.
+
+Key listing, secret release, quorum approval, deployment and unrelated commands
+never collect this password or receive this header. This does not add general
+account-password handling to other account/security mutation commands.
+
+Account prompts and these key prompts share a cooperative cancellation owner.
+Typed Ctrl-C and external SIGINT cancel and join the input worker before the
+command returns, restoring terminal echo/raw mode before exit or further work.
+This also covers registration confirmation and recovery-code acknowledgement.
+
 ## Gateway integration contract
 
 Native clients negotiate support using the successful begin response, before
@@ -87,8 +124,15 @@ cargo test --locked --all-features --lib --no-run --message-format=json > test-a
 python3 -c 'import json; print(next(x["executable"] for x in map(json.loads, open("test-artifacts.json")) if x.get("reason") == "compiler-artifact" and x.get("target", {}).get("name") == "cli" and x.get("executable")))'
 # Pass the printed library test binary path:
 python3 tests/password_auth_pty.py /path/to/cli-test-binary
+python3 tests/key_password_pty.py /path/to/cli-test-binary
 ```
 
-The PTY harness checks confirmation, blank unenrolled login, mismatch, Ctrl-C,
-EOF, no-echo behavior, terminal restoration, stderr-only recovery display, and
-refusal of redirected registration and recovery output.
+The account PTY harness checks confirmation, blank unenrolled login, mismatch,
+typed Ctrl-C, real external SIGINT, EOF, no-echo behavior, terminal restoration,
+stderr-only recovery display, and refusal of redirected registration, key
+password input and recovery output. The key-command PTY harness drives all four
+real command entry points against an in-process HTTP fixture, including native
+challenge ordering, complete QR-signed requests, rejected-password non-replay,
+and external-SIGINT cancellation before any challenge. It uses no external
+services or USB hardware. Native final signatures still require qualification
+with a real security key against the matching gateway.

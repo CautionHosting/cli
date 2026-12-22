@@ -4,18 +4,18 @@
 //! Account-password input and one-time recovery-code presentation for native auth.
 //! Secrets are never accepted as command arguments or written to the CLI config.
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 
 use dterror::{BoxError, CtxError, Location, ResultExt};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::cancellation::Cancellation;
+use super::cancellation;
 
 #[derive(Debug, thiserror::Error, CtxError)]
 pub(super) enum PasswordError {
     #[error(
-        "Registration requires interactive stdin and stderr for hidden password entry and recovery codes [{location}]"
+        "Account passwords require interactive stdin and stderr for hidden input and recovery codes [{location}]"
     )]
     NonInteractive {
         #[location]
@@ -100,10 +100,15 @@ fn interactive() -> bool {
 }
 
 /// Refuse redirected recovery output before creating an account or touching a key.
-pub(super) fn registration_password() -> Result<Zeroizing<String>, PasswordError> {
-    confirmed_password(interactive(), |label| {
-        Cancellation::default().password(label)
-    })
+pub(super) async fn registration_password() -> Result<Zeroizing<String>, PasswordError> {
+    if !interactive() {
+        return Err(PasswordError::NonInteractive {
+            location: std::panic::Location::caller(),
+        });
+    }
+    cancellation::input(|cancel| confirmed_password(true, |label| cancel.password(label)))
+        .await
+        .with_context(PasswordErrorCtx::input())?
 }
 
 fn confirmed_password(
@@ -143,10 +148,42 @@ fn confirmed_password(
 
 /// Blank skips the independent password for accounts that have not enrolled.
 /// Headless legacy logins remain unchanged and never wait for password input.
-pub(super) fn login_password() -> Result<Option<Zeroizing<String>>, PasswordError> {
-    optional_password(interactive(), |label| {
-        Cancellation::default().password(label)
+pub(super) async fn login_password() -> Result<Option<Zeroizing<String>>, PasswordError> {
+    if !interactive() {
+        return Ok(None);
+    }
+    cancellation::input(|cancel| optional_password(true, |label| cancel.password(label)))
+        .await
+        .with_context(PasswordErrorCtx::input())?
+}
+
+/// Enrolled key mutations never accept blank or redirected password input.
+pub(super) async fn mutation_password() -> Result<Zeroizing<String>, PasswordError> {
+    if !interactive() {
+        return Err(PasswordError::NonInteractive {
+            location: std::panic::Location::caller(),
+        });
+    }
+    cancellation::input(|cancel| {
+        let password = Zeroizing::new(
+            cancel
+                .password("Account password (not your key PIN): ")
+                .with_context(PasswordErrorCtx::input())?,
+        );
+        if password.is_empty() {
+            return Err(PasswordError::Empty {
+                location: std::panic::Location::caller(),
+            });
+        }
+        if password.len() > 4096 {
+            return Err(PasswordError::TooLong {
+                location: std::panic::Location::caller(),
+            });
+        }
+        Ok(password)
     })
+    .await
+    .with_context(PasswordErrorCtx::input())?
 }
 
 fn optional_password(
@@ -190,7 +227,7 @@ impl Drop for RecoveryCodes {
 }
 
 impl RecoveryCodes {
-    pub(super) fn present(&self, factor: PasswordFactor) -> Result<(), PasswordError> {
+    pub(super) async fn present(self, factor: PasswordFactor) -> Result<(), PasswordError> {
         if self.0.is_empty() {
             if factor == PasswordFactor::Password {
                 return Err(PasswordError::InvalidCodes {
@@ -204,13 +241,37 @@ impl RecoveryCodes {
                 location: std::panic::Location::caller(),
             });
         }
-        self.present_to(&mut io::stderr().lock(), &mut io::stdin().lock())
+        cancellation::input(move |cancel| {
+            self.present_with(&mut io::stderr(), |_, label| cancel.password(label))
+        })
+        .await
+        .with_context(PasswordErrorCtx::recovery_output())?
     }
 
+    #[cfg(test)]
     fn present_to(
         &self,
         output: &mut impl Write,
-        input: &mut impl BufRead,
+        input: &mut impl io::BufRead,
+    ) -> Result<(), PasswordError> {
+        self.present_with(output, |output, label| {
+            output.write_all(label.as_bytes())?;
+            output.flush()?;
+            let mut line = Zeroizing::new(String::new());
+            if input.read_line(&mut line)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "recovery codes not acknowledged",
+                ));
+            }
+            Ok(std::mem::take(&mut *line))
+        })
+    }
+
+    fn present_with<W: Write>(
+        &self,
+        output: &mut W,
+        mut read: impl FnMut(&mut W, &str) -> io::Result<String>,
     ) -> Result<(), PasswordError> {
         use PasswordErrorCtx as Ctx;
         // Prevent terminal-control injection or unbounded display from a malformed response.
@@ -232,24 +293,14 @@ impl RecoveryCodes {
             writeln!(output, "  {code}").with_context(Ctx::recovery_output())?;
         }
         loop {
-            write!(
-                output,
-                "Type 'saved' after securely saving your recovery codes: "
-            )
-            .with_context(Ctx::recovery_output())?;
             output.flush().with_context(Ctx::recovery_output())?;
-            let mut acknowledgement = Zeroizing::new(String::new());
-            if input
-                .read_line(&mut acknowledgement)
-                .with_context(Ctx::recovery_output())?
-                == 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "recovery codes not acknowledged",
-                ))
-                .with_context(Ctx::recovery_output());
-            }
+            let acknowledgement = Zeroizing::new(
+                read(
+                    output,
+                    "Type 'saved' after securely saving your recovery codes: ",
+                )
+                .with_context(Ctx::recovery_output())?,
+            );
             if acknowledgement.trim() == "saved" {
                 return Ok(());
             }
@@ -276,12 +327,16 @@ pub(super) fn finish_error(body: String) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_legacy_registration_may_omit_codes() {
-        let codes = RecoveryCodes::default();
-        codes.present(PasswordFactor::Legacy).unwrap();
+    #[tokio::test]
+    async fn only_legacy_registration_may_omit_codes() {
+        RecoveryCodes::default()
+            .present(PasswordFactor::Legacy)
+            .await
+            .unwrap();
         assert!(matches!(
-            codes.present(PasswordFactor::Password),
+            RecoveryCodes::default()
+                .present(PasswordFactor::Password)
+                .await,
             Err(PasswordError::InvalidCodes { .. })
         ));
     }
@@ -514,18 +569,30 @@ mod tests {
     }
 
     /// Invoked by tests/password_auth_pty.py to exercise the real no-echo input.
-    #[test]
+    #[tokio::test]
     #[ignore = "requires an isolated PTY"]
-    fn terminal_driver() {
+    async fn terminal_driver() {
         let scenario = std::env::var("CAUTION_PASSWORD_AUTH_TEST").unwrap();
         let result = match scenario.as_str() {
-            "recovery" => RecoveryCodes(vec!["ab12-34cd".into()]).present(PasswordFactor::Password),
-            "login" => login_password()
+            "recovery" | "recovery_sigint" => {
+                RecoveryCodes(vec!["ab12-34cd".into()])
+                    .present(PasswordFactor::Password)
+                    .await
+            }
+            "mutation" | "mutation_sigint" => mutation_password()
+                .await
+                .map(|password| assert_eq!(password.as_str(), "unique account phrase")),
+            "login" | "login_sigint" => login_password()
+                .await
                 .map(|password| assert_eq!(password.unwrap().as_str(), "unique account phrase")),
-            "legacy" => login_password().map(|password| assert!(password.is_none())),
+            "legacy" => login_password()
+                .await
+                .map(|password| assert!(password.is_none())),
             _ => registration_password()
+                .await
                 .map(|password| assert_eq!(password.as_str(), "unique account phrase")),
         };
+        assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
         if result.is_err() {
             eprintln!("Password input refused; terminal restored");
             std::process::exit(1);

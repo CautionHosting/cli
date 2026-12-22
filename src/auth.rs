@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod authenticator_info_tests;
 pub(crate) mod cancellation;
+pub(crate) mod key_password;
 mod password;
 
 use authenticator::{
@@ -757,9 +758,11 @@ pub(crate) async fn register(
         response.json().await.with_context(Ctx::parse_begin())?;
     let password = match password_factor {
         password::PasswordFactor::Legacy => None,
-        password::PasswordFactor::Password => {
-            Some(password::registration_password().with_context(Ctx::password())?)
-        }
+        password::PasswordFactor::Password => Some(
+            password::registration_password()
+                .await
+                .with_context(Ctx::password())?,
+        ),
     };
     output::verbose(client.verbose, "Registration challenge received");
     output::verbose(
@@ -815,6 +818,7 @@ pub(crate) async fn register(
         finish_resp
             .recovery_codes
             .present(password_factor)
+            .await
             .with_context(Ctx::password())?;
         save_result.with_context(Ctx::save_config())?;
 
@@ -1975,9 +1979,9 @@ async fn perform_login(
     let begin_resp: LoginBeginResponse = response.json().await.with_context(Ctx::parse_begin())?;
     let password = match password_factor {
         password::PasswordFactor::Legacy => None,
-        password::PasswordFactor::Password => {
-            password::login_password().with_context(Ctx::password())?
-        }
+        password::PasswordFactor::Password => password::login_password()
+            .await
+            .with_context(Ctx::password())?,
     };
     output::verbose(client.verbose, "Login challenge received");
     output::verbose(
@@ -2142,6 +2146,7 @@ pub(crate) async fn signed_request_qr(
     path: &str,
     method: reqwest::Method,
     body_json: Vec<u8>,
+    account_password: Option<&key_password::PreparedMutation>,
 ) -> Result<reqwest::Response, SignedRequestQrError> {
     use SignedRequestQrErrorCtx as Ctx;
 
@@ -2259,7 +2264,7 @@ pub(crate) async fn signed_request_qr(
 
     // Step 4: Send the actual request with the FIDO2 assertion from the phone
     let response = client
-        .signed_operation_request(method, path)
+        .signed_operation_request_with_password(method, path, account_password)
         .header("X-Fido2-Challenge-Id", &challenge_id)
         .header("X-Fido2-Response", &fido2_response)
         .header("Content-Type", "application/json")

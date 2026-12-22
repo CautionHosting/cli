@@ -1990,6 +1990,14 @@ pub(crate) enum GitUrlToArchiveUrlsError {
 
 #[derive(Debug, thiserror::Error, CtxError)]
 pub(crate) enum SignedRequestError {
+    #[error("account password step-up failed [{location}]")]
+    AccountPassword {
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+
     #[error("failed to get FIDO2 sign challenge [{location}]")]
     GetSignChallenge {
         #[location]
@@ -3537,6 +3545,18 @@ enclave "default" {{
         }
     }
 
+    fn signed_operation_request_with_password(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        account_password: Option<&auth::key_password::PreparedMutation>,
+    ) -> reqwest::RequestBuilder {
+        match account_password {
+            Some(prepared) => prepared.request(method),
+            None => self.signed_operation_request(method, path),
+        }
+    }
+
     async fn signed_request(
         &self,
         session_id: &str,
@@ -3560,10 +3580,28 @@ enclave "default" {{
                 .with_context(Ctx::send_request());
         }
 
+        let account_password = auth::key_password::prepare(self, session_id, &method, path)
+            .await
+            .with_context(Ctx::account_password())?;
+
         if self.qr {
-            return auth::signed_request_qr(self, session_id, path, method, body)
-                .await
-                .with_context(Ctx::get_assertion());
+            let response = auth::signed_request_qr(
+                self,
+                session_id,
+                path,
+                method,
+                body,
+                account_password.as_ref(),
+            )
+            .await
+            .with_context(Ctx::get_assertion())?;
+            return match account_password {
+                Some(prepared) => prepared
+                    .finish(response)
+                    .await
+                    .with_context(Ctx::account_password()),
+                None => Ok(response),
+            };
         }
 
         let body_json = body;
@@ -3628,7 +3666,7 @@ enclave "default" {{
         output::verbose(self.verbose, "Sending FIDO2-signed request");
 
         let response = self
-            .signed_operation_request(method, path)
+            .signed_operation_request_with_password(method, path, account_password.as_ref())
             .header("X-Fido2-Challenge-Id", &sign_resp.challenge_id)
             .header("X-Fido2-Response", &fido_response_b64)
             .header("Content-Type", "application/json")
@@ -3637,7 +3675,13 @@ enclave "default" {{
             .await
             .with_context(Ctx::send_request())?;
 
-        Ok(response)
+        match account_password {
+            Some(prepared) => prepared
+                .finish(response)
+                .await
+                .with_context(Ctx::account_password()),
+            None => Ok(response),
+        }
     }
 
     async fn join_capacity_waitlist(
