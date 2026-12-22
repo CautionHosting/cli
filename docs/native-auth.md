@@ -1,7 +1,12 @@
 # Native registration and login
 
-On gateways advertising password support, `caution register` uses a USB security
-key and an independent account password.
+On gateways advertising password support, registration uses a USB security key
+and an independent account password. With your invite code in `INVITE_CODE`, run:
+
+```sh
+caution register --invite-code "$INVITE_CODE"
+```
+
 The account password is **not** your security-key PIN. Enter and confirm it in
 hidden prompts before touching the key. Use 15-128 characters and avoid common
 or compromised passwords. The server applies normalization and password policy.
@@ -29,10 +34,10 @@ header does not expose account enrollment, so the CLI cannot select the prompt
 based on a username. Existing passkey-only accounts still send
 no password when the prompt is blank. Noninteractive legacy login also sends no
 password and does not wait for password input. Enrolled users must log in
-interactively, or use `caution login --qr` and complete authentication on their
-other device. Older gateways without the capability header keep their original
-passkey-only registration and login, with no account-password prompt or field.
-QR login behavior is unchanged.
+interactively, or use `caution login --qr --username <name>` and complete
+authentication on their other device. Older gateways without the capability
+header keep their original passkey-only registration and login, with no
+account-password prompt or field.
 
 A failed password does not trigger an automatic retry of the assertion. Start a
 new login after correcting the password or waiting for any account protection
@@ -46,8 +51,8 @@ check `GET /password/status` using the current live user session before starting
 a native or QR signing challenge. Enrolled accounts receive a hidden account
 password prompt. This is not the security-key PIN. The prompt requires terminal
 stdin and stderr and refuses blank input. Key validation, duplicate checks and
-key lookup still happen before this step, so invalid or already-added keys do
-not consume a signing challenge or password attempt.
+key lookup still happen before this step where applicable. A key rejected
+locally does not consume a signing challenge or password attempt.
 
 The final key mutation alone carries `X-Account-Password`, standard Base64 of
 the exact UTF-8 input, including spaces. The gateway handles NFC normalization.
@@ -93,8 +98,9 @@ Clients then use these public JSON fields:
   ceremony `session` and a required `password` string when support was advertised.
   The password field is omitted for legacy gateways.
 - Successful register finish: existing `expires_at` and session cookie, plus
-  `recovery_codes`, an array of strings. The CLI accepts an absent field for
-  compatibility with older passkey-only gateways.
+  `recovery_codes`, an array of strings. Only legacy passkey-only registration
+  may omit the codes. If password support was advertised, missing or empty codes
+  are an error even though the account may already exist.
 - `POST /auth/login/begin`: unchanged `username` field, including blank usernames
   for discoverable login. Read the capability header, not an enrollment hint.
 - `POST /auth/login/finish`: existing WebAuthn assertion fields plus the ceremony

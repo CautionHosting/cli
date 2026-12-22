@@ -101,6 +101,12 @@ a hidden, confirmed account password and shows one-time recovery codes on an
 interactive terminal. Native `caution login` asks for that password separately
 from your security-key PIN. Leave it blank only for an account that has not
 enrolled. Older passkey-only gateways keep their existing flow without account-password prompts.
+
+If you have an account password, the CLI also asks for it before you approve
+an SSH or PGP key addition or removal, including with `--qr`. Enter it in the
+terminal, not on the device approving the signature. Listing keys does not
+require a password.
+
 See [native authentication](docs/native-auth.md) for safe recovery-code handling,
 legacy-account behavior, and the public gateway integration contract.
 
