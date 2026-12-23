@@ -3207,9 +3207,10 @@ enum StageGitSourceError {
     },
 
     #[error(
-        "git {operation} failed for --app-source-url; check that the repository exposes commit {commit} [{location}]"
+        "git {operation} failed for --app-source-url (commit {commit}). {diagnostic} [{location}]"
     )]
     OverrideFailed {
+        diagnostic: &'static str,
         operation: &'static str,
         commit: String,
         #[location]
@@ -3304,6 +3305,57 @@ enum StageGitSourceError {
     },
 }
 
+// Git and remote helpers can echo credentials, headers or arbitrary server text.
+// Report only recognized causes, never raw stderr, even with --verbose.
+fn override_diagnostic(stderr: &[u8]) -> &'static str {
+    let error = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let contains = |patterns: &[&str]| patterns.iter().any(|pattern| error.contains(pattern));
+    if contains(&[
+        "authentication failed",
+        "permission denied (publickey",
+        "could not read username",
+        "could not read password",
+        "returned error: 401",
+        "returned error: 403",
+    ]) {
+        "Git authentication or authorization failed. Check your credentials and repository access."
+    } else if contains(&[
+        "certificate verification failed",
+        "ssl certificate problem",
+        "host key verification failed",
+    ]) {
+        "Git could not verify the server identity. Check the server certificate or SSH host key."
+    } else if contains(&[
+        "could not resolve",
+        "failed to connect",
+        "connection refused",
+        "timed out",
+        "network is unreachable",
+    ]) {
+        "Git could not reach the repository. Check the host name and network connection."
+    } else if contains(&[
+        "not our ref",
+        "couldn't find remote ref",
+        "unadvertised object",
+    ]) {
+        "The published commit is unavailable. Check that the mirror contains and serves this commit."
+    } else if contains(&[
+        "does not appear to be a git repository",
+        "repository not found",
+        "could not read from remote repository",
+    ]) {
+        "Git could not open the repository. Check the repository URL and your access permissions."
+    } else if contains(&[
+        "no space left on device",
+        "permission denied",
+        "read-only file system",
+    ]) {
+        "Check available disk space and filesystem permissions."
+    } else {
+        "Check your Git configuration and repository access."
+    }
+}
+
 /// Fetch exactly the published commit, independent of the mirror's branch names.
 /// Only the staged files and local cache identity depend on the override.
 async fn stage_fetch_override(
@@ -3335,7 +3387,8 @@ async fn stage_fetch_override(
         ("fetch", &["--no-tags", "--depth=1", "--", url, commit][..]),
     ] {
         let mut git = git_command(&[]);
-        git.arg("--git-dir")
+        git.env("LC_ALL", "C")
+            .arg("--git-dir")
             .arg(repo.path())
             .arg(operation)
             .args(args);
@@ -3346,6 +3399,7 @@ async fn stage_fetch_override(
             .with_context(Ctx::run_git(operation))?;
         if !result.status.success() {
             return Err(StageGitSourceError::OverrideFailed {
+                diagnostic: override_diagnostic(&result.stderr),
                 operation,
                 commit: commit.to_owned(),
                 location: std::panic::Location::caller(),
@@ -3353,7 +3407,9 @@ async fn stage_fetch_override(
         }
     }
     // Archive by object ID, not FETCH_HEAD or the mirror's default branch.
-    let mut source = archive_git_commit(repo.path(), commit.to_owned(), verbose).await?;
+    let mut git = tokio::process::Command::new("git");
+    git.arg("--git-dir").arg(repo.path());
+    let mut source = archive_git_commit(git, commit.to_owned(), verbose).await?;
     let mut key = Sha256::new();
     key.update(url.as_bytes());
     key.update(commit.as_bytes());
@@ -3416,18 +3472,19 @@ async fn stage_git_source(
         .trim()
         .to_string();
 
-    archive_git_commit(&repo_root, commit, client.verbose).await
+    let mut git = tokio::process::Command::new("git");
+    git.current_dir(repo_root);
+    archive_git_commit(git, commit, client.verbose).await
 }
 
 async fn archive_git_commit(
-    repo_root: &Path,
+    mut git: tokio::process::Command,
     commit: String,
     verbose: bool,
 ) -> Result<StagedSource, StageGitSourceError> {
     use StageGitSourceErrorCtx as Ctx;
-    let archive_output = tokio::process::Command::new("git")
+    let archive_output = git
         .args(["archive", "--format=tar.gz", &commit])
-        .current_dir(repo_root)
         .output()
         .await
         .with_context(Ctx::archive_commit(commit.clone()))?;
@@ -3448,9 +3505,7 @@ async fn archive_git_commit(
     output::verbose(
         verbose,
         format!(
-            "Staged local Git commit {} from {} into {}",
-            commit,
-            repo_root.display(),
+            "Staged Git commit {commit} into {}",
             temp_dir.path().display()
         ),
     );
@@ -4811,6 +4866,45 @@ mod tests {
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    #[test]
+    fn mirror_fetch_respects_explicit_bare_repository_policy() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "verify::tests::mirror_fetch_preserves_the_published_builder_manifest",
+                "--nocapture",
+            ])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+            .env("GIT_CONFIG_VALUE_0", "explicit")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn mirror_diagnostics_never_echo_credentials() {
+        for (cause, expected) in [
+            ("Authentication failed", "credentials"),
+            ("SSL certificate problem", "certificate"),
+            ("Could not resolve host", "network"),
+            ("upload-pack: not our ref", "published commit"),
+            ("unknown failure", "Git configuration"),
+        ] {
+            let stderr = format!(
+                "fatal: {cause} for https://user:secret@example.org/?token=secret\nAuthorization: Bearer secret"
+            );
+            let diagnostic = override_diagnostic(stderr.as_bytes());
+            assert!(diagnostic.contains(expected));
+            assert!(!diagnostic.contains("secret"));
+        }
+    }
+
     #[tokio::test]
     async fn mirror_fetch_preserves_the_published_builder_manifest() {
         let mirror = tempfile::tempdir().unwrap();
@@ -4873,6 +4967,13 @@ mod tests {
         assert_ne!(staged.cache_key, other.cache_key);
         assert!(staged.cache_key.starts_with("fetch-v1-"));
         assert!(!staged.cache_key.contains(url));
+        let missing = mirror.path().join("secret-missing.git");
+        let Err(error) = stage_fetch_override(&manifest, missing.to_str().unwrap(), true).await
+        else {
+            panic!("missing repository unexpectedly fetched");
+        };
+        assert!(error.to_string().contains("repository URL"), "{error}");
+        assert!(!format!("{error:?}").contains("secret-missing"));
         manifest.app_source.as_mut().unwrap().commit = "HEAD".into();
         assert!(matches!(
             stage_fetch_override(&manifest, url, false).await,
