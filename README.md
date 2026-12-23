@@ -132,6 +132,13 @@ older `--from-local` and `--save-pcrs` options are deprecated. See
 [app deployments](docs/app-deployments.md) and
 [hosted service verification](docs/public-components.md).
 
+To fetch the published application commit from a Git mirror you trust, add
+`--app-source-url <git-url>`. The mirror must serve that exact commit, but its
+branch names can differ. The verifier keeps the original repository URLs and
+branch in the measured manifest. It does not substitute the mirror's `HEAD`.
+If the manifest has no application commit or the mirror cannot serve it, use
+`--from-tarball <path>` with an independently obtained source archive instead.
+
 ## Operational workflows
 
 ### CI SSH App Access

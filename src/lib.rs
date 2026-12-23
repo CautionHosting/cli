@@ -604,7 +604,7 @@ enum Commands {
         #[arg(
             long,
             group = "verify_source",
-            help = "Git URL to fetch application source"
+            help = "Fetch the published application commit from this Git repository without changing the measured manifest"
         )]
         app_source_url: Option<String>,
         #[arg(
