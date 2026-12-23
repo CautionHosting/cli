@@ -2488,6 +2488,13 @@ pub(crate) enum VerifyError {
         source: BoxError,
     },
 
+    #[error("{guidance} [{location}]")]
+    MissingCheckout {
+        guidance: String,
+        #[location]
+        location: Location,
+    },
+
     #[error("failed to stage Git source [{location}]")]
     StageGitSource {
         #[location]
@@ -2600,6 +2607,7 @@ pub(crate) async fn verify(
     use VerifyErrorCtx as Ctx;
     if let Some(image) = verify_result(
         client,
+        attestation_url.is_some() && trust_path == trusted_hashes_path(None),
         attestation_url,
         from_local,
         from_tarball,
@@ -2641,6 +2649,7 @@ pub(crate) async fn verify_service(
     let url = [endpoint.trim_end_matches('/'), "/attestation"].concat();
     let image = verify_result(
         client,
+        false,
         Some(url),
         false,
         None,
@@ -2659,6 +2668,7 @@ pub(crate) async fn verify_service(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn verify_result(
     client: &ApiClient,
+    explicit_endpoint: bool,
     attestation_url_opt: Option<String>,
     from_local: bool,
     from_tarball: Option<PathBuf>,
@@ -2981,9 +2991,22 @@ async fn verify_result(
         } else {
             output::status("\nBuilding local source at HEAD (manifest has no app commit)");
         }
-        let source = stage_git_source(client, manifest_commit)
-            .await
-            .with_context(Ctx::stage_git_source())?;
+        let source = match stage_git_source(client, manifest_commit).await {
+            Ok(source) => source,
+            Err(StageGitSourceError::NotAGitRepo { stderr, .. })
+                if stderr.starts_with("fatal: not a git repository") =>
+            {
+                output::verbose(client.verbose, &stderr);
+                return Err(VerifyError::MissingCheckout {
+                    guidance: checkout_guidance(
+                        explicit_endpoint.then_some(&attestation_url),
+                        manifest.as_ref(),
+                    ),
+                    location: std::panic::Location::caller(),
+                });
+            }
+            Err(error) => return Err(error).with_context(Ctx::stage_git_source()),
+        };
         build_and_get_pcrs(client, manifest.clone(), no_cache, Some(&source))
             .await
             .with_context(Ctx::build_and_get_pcrs())?
@@ -3193,6 +3216,48 @@ async fn build_local_docker_image(
         .with_context(Ctx::build_image())
 }
 
+// Only interpolate simple, credential-free URLs into copyable shell commands.
+fn example_url(url: &reqwest::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url
+            .as_str()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/".contains(&b))
+}
+
+fn checkout_guidance(
+    endpoint: Option<&reqwest::Url>,
+    manifest: Option<&enclave_builder::EnclaveManifest>,
+) -> String {
+    let mut message = String::from(
+        "Application source code required for verification.\n\nCaution independently rebuilds the application to check that the running enclave matches its source code.\nNo Git repository was found in the current directory or its parents.\n\nRun this command from the application's Git repository, or add --from-tarball /path/to/source.tar.gz to use a local source archive.",
+    );
+    let Some(manifest) = manifest else {
+        return message;
+    };
+    let repo = manifest.app_source.as_ref().and_then(|app| {
+        let [raw] = app.urls.as_slice() else {
+            return None;
+        };
+        let url = reqwest::Url::parse(raw).ok()?;
+        (hosted_source::commit_valid(&app.commit)
+            && url.scheme() == "https"
+            && example_url(&url)
+            && url.as_str() == raw
+            && url.path().ends_with(".git"))
+        .then_some(url)
+    });
+    if let (Some(endpoint), Some(repo)) = (endpoint.filter(|url| example_url(url)), repo) {
+        message.push_str(&format!("\n\nThe unsigned manifest suggests an unverified repository. Only run this command if you independently trust the source:\n\n  caution verify --attestation-url {endpoint} --app-source-url {repo}"));
+    } else {
+        message.push_str(
+            "\nYou can also add --app-source-url with the Git URL of a repository you trust.",
+        );
+    }
+    message
+}
+
 #[derive(Debug, thiserror::Error, CtxError)]
 enum StageGitSourceError {
     #[error("failed to locate Git repository [{location}]")]
@@ -3204,9 +3269,7 @@ enum StageGitSourceError {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
-    #[error(
-        "Default source verification must be run inside a Git repository: {stderr} [{location}]"
-    )]
+    #[error("Git could not locate the application checkout: {stderr} [{location}]")]
     NotAGitRepo {
         stderr: String,
 
@@ -3291,6 +3354,7 @@ async fn stage_git_source(
     use StageGitSourceErrorCtx as Ctx;
 
     let root_output = tokio::process::Command::new("git")
+        .env("LC_ALL", "C")
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .await
