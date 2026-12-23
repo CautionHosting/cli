@@ -19,9 +19,18 @@ fi
 # Create install directory if it doesn't exist
 mkdir -p "$INSTALL_DIR"
 
-# Copy and rename binary
-cp "$SOURCE" "$INSTALL_DIR/$BINARY_NAME"
-chmod +x "$INSTALL_DIR/$BINARY_NAME"
+# Rename on the same filesystem so running processes keep their old executable.
+destination="$INSTALL_DIR/$BINARY_NAME"
+if [ -d "$destination" ]; then
+    echo "Error: $destination is a directory" >&2
+    exit 1
+fi
+staged=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.XXXXXXXX")
+trap 'rm -f "$staged"' EXIT
+cp "$SOURCE" "$staged"
+chmod 0755 "$staged"
+mv -f "$staged" "$destination"
+trap - EXIT
 
 echo "Installed $BINARY_NAME to $INSTALL_DIR/$BINARY_NAME"
 

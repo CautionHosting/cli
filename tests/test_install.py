@@ -66,6 +66,35 @@ class InstallerTests(unittest.TestCase):
         installed = self.home / ".local" / "bin" / "caution"
         self.assertEqual(installed.read_bytes(), contents)
 
+    def test_replaces_running_binary_without_interrupting_it(self):
+        installed = self.home / ".local/bin/caution"
+        installed.parent.mkdir(parents=True)
+        shutil.copy(shutil.which("cat"), installed)
+        self.write_binary(self.repo, b"#!/bin/sh\necho updated\n")
+        with subprocess.Popen([installed], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as old:
+            try:
+                result = self.run_installer(self.repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(subprocess.check_output([installed], timeout=5), b"updated\n")
+                self.assertEqual(old.communicate(b"original\n", timeout=5)[0], b"original\n")
+            finally:
+                if old.poll() is None:
+                    old.kill()
+
+    def test_failed_copy_preserves_install_and_removes_staging_file(self):
+        installed = self.home / ".local/bin/caution"
+        installed.parent.mkdir(parents=True)
+        installed.write_bytes(b"original")
+        self.write_binary(self.repo, b"updated")
+        copy = self.other / "cp"
+        copy.write_text('#!/bin/sh\necho partial > "$2"\nexit 1\n')
+        copy.chmod(0o755)
+        self.env["PATH"] = str(self.other) + os.pathsep + self.env["PATH"]
+        result = self.run_installer(self.repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(installed.read_bytes(), b"original")
+        self.assertEqual(list(installed.parent.iterdir()), [installed])
+
     def test_missing_checkout_binary_does_not_install_cwd_binary(self):
         self.write_binary(self.other, b"not the checkout binary\n")
         result = self.run_installer(self.other)
