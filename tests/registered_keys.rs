@@ -98,13 +98,15 @@ async fn registered_fingerprint_checked_before_generation() {
                     "{profile}, direct={direct}: {stderr}"
                 );
                 if valid {
-                    assert!(
-                        stderr.contains(&format!("alice · External PGP · {expected}")),
-                        "{stderr}"
-                    );
+                    let share = match profile {
+                        "classical" => "",
+                        _ => "Post-quantum  ",
+                    };
+                    let row = format!("alice   External PGP   {share}{expected}\n");
+                    assert!(stderr.contains(&row), "{stderr}");
                 } else {
                     assert!(stderr.contains("registered PGP fingerprint"), "{stderr}");
-                    assert!(!stderr.contains("Initialize quorum:"));
+                    assert!(!stderr.contains("New quorum"));
                 }
                 assert!(!dir.join(".caution/quorum-bundle.json").exists());
                 for root in ["config", "Library/Application Support"] {

@@ -108,9 +108,6 @@ const GENERATING: &str = "Generating the quorum in Keymaker's enclave, usually u
 /// What this CLI cannot tell about the passkey holders of a V2 bundle.
 pub(crate) const V2_PASSKEY_UNCHECKED: &str = "This CLI does not check the key-service generation, that the key service issued the passkey holders' certificates, or whose passkey credentials the bundle lists.";
 
-/// How a passkey holder of a V2 bundle is shown. It never counts as classical.
-pub(crate) const V2_PASSKEY_LABEL: &str = "Passkey (post-quantum share)";
-
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Profile {
@@ -249,23 +246,6 @@ fn pq_shares_needed(threshold: u8, classical: usize) -> Result<usize, InitError>
         )));
     }
     Ok(usize::from(threshold) - classical)
-}
-
-fn remaining_pq_shares(
-    threshold: u8,
-    classical: usize,
-    passkeys: bool,
-) -> Result<String, InitError> {
-    let remaining = pq_shares_needed(threshold, classical)?;
-    Ok(if passkeys {
-        format!(
-            "For stored shares, an attacker who breaks every classical key still needs {remaining} of the post-quantum shares. Passkey approvals use P-256, which is not post-quantum: an attacker who breaks it could forge an approval."
-        )
-    } else {
-        format!(
-            "An attacker who breaks every classical key still needs {remaining} of the post-quantum shares."
-        )
-    })
 }
 
 #[derive(Clone, Debug)]
@@ -850,12 +830,75 @@ fn pgp_selection_menu(member: &Member) -> String {
     menu
 }
 
-fn participant_summary(member: &Member, participant: &Participant) -> String {
-    let name = crate::share_release::terminal_label(&member.username);
-    match &participant.primary_fingerprint {
-        Some(fingerprint) => format!("{name} · External PGP · {fingerprint}"),
-        None => format!("{name} · Passkey · Caution Enclave-held key"),
+/// HOLDER, APPROVES WITH, SHARE, CERTIFICATE.
+type HolderRow = [Option<String>; 4];
+
+/// Who the new quorum has, in the order of the bundle: local certificates first.
+fn holder_rows(
+    local: &[Cert],
+    participants: &[Participant],
+    members: &[Member],
+    hybrid: Option<&HybridSelection>,
+) -> Vec<HolderRow> {
+    let pgp = |name, fingerprint| (name, "External PGP", Some(fingerprint));
+    let local = local
+        .iter()
+        .enumerate()
+        .map(|(index, cert)| pgp(format!("Holder {}", index + 1), cert.fingerprint().to_hex()));
+    let selected = participants.iter().map(|participant| {
+        let member = members
+            .iter()
+            .find(|member| member.user_id == participant.user_id)
+            .expect("resolved participant");
+        let name = crate::share_release::terminal_label(&member.username);
+        match &participant.primary_fingerprint {
+            Some(fingerprint) => pgp(name, fingerprint.clone()),
+            None => (name, "Passkey", None),
+        }
+    });
+    local
+        .chain(selected)
+        .enumerate()
+        .map(|(index, (name, approval, certificate))| {
+            let share = hybrid.map(|selection| match selection.holders[index] {
+                ExpectedHolder::Pgp(Holder::Classical { .. }) => "Classical".to_owned(),
+                _ => "Post-quantum".to_owned(),
+            });
+            [Some(name), Some(approval.to_owned()), share, certificate]
+        })
+        .collect()
+}
+
+/// What the user confirms before anything is generated. `pq_shares` is set for V2.
+fn creation_summary(
+    name: Option<&str>,
+    quorum: (u8, usize),
+    keymaker: &str,
+    rows: &[HolderRow],
+    pq_shares: Option<usize>,
+) -> String {
+    let name = name.map_or_else(String::new, |name| {
+        format!(" {}", crate::share_release::terminal_label(name))
+    });
+    let profile = pq_shares.map_or("classical", |_| "post-quantum");
+    let (threshold, count) = quorum;
+    let mut lines = vec![format!(
+        "New quorum{name}: {profile}, {threshold} of {count} holders required, created by {keymaker}\n"
+    )];
+    lines.extend(crate::quorum_inspect::table(
+        ["HOLDER", "APPROVES WITH", "SHARE", "CERTIFICATE"],
+        rows,
+    ));
+    if let Some(needed) = pq_shares {
+        let plural = if needed == 1 { "" } else { "s" };
+        lines.push(format!(
+            "\nEvery unlock needs at least {needed} post-quantum share{plural}."
+        ));
+        if rows.iter().any(|row| row[1].as_deref() == Some("Passkey")) {
+            lines.push("Passkey approvals use P-256, which is not post-quantum.".into());
+        }
     }
+    lines.join("\n")
 }
 
 fn select_participants(
@@ -1136,24 +1179,6 @@ impl HybridSelection {
     }
 }
 
-/// The passkey holders of a created bundle. [`HybridSelection::check`] saw one generation.
-fn passkey_holder_lines(keyring: &[Holder]) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut generation = None;
-    for (index, holder) in keyring.iter().enumerate() {
-        if let Some(named) = holder.service_generation() {
-            generation = Some(named);
-            lines.push(format!("  Holder {} · {V2_PASSKEY_LABEL}", index + 1));
-        }
-    }
-    if let Some(generation) = generation {
-        lines.push(format!(
-            "Key-service generation {generation}, as stated in the bundle. {V2_PASSKEY_UNCHECKED}"
-        ));
-    }
-    lines
-}
-
 async fn run_inner(
     client: &ApiClient,
     mut options: Options,
@@ -1259,64 +1284,31 @@ async fn run_inner(
     let policy = parse_policy(&policy_text)?;
     let saved_policy_path = Path::new(".caution/keymaker-pcr-policy.json");
     check_saved_policy(saved_policy_path, &policy)?;
-    eprintln!(
-        "Initialize quorum: {threshold} of {count}; {}",
-        endpoint.as_deref().unwrap_or("Platform-hosted Keymaker")
-    );
-    for cert in &local {
-        let cert = Cert::from_bytes(cert.as_bytes())
-            .with_context(Ctx::new("invalid local certificate"))?;
-        eprintln!("  Local PGP {}", cert.fingerprint());
-    }
-    for p in &participants {
-        let member = members
-            .iter()
-            .find(|m| m.user_id == p.user_id)
-            .expect("resolved participant");
-        eprintln!("  {}", participant_summary(member, p));
-    }
-    if participants
+    let local_certs = local
         .iter()
-        .any(|p| p.key_source == "caution_backed_pgp")
-    {
-        eprintln!(
-            "Your passkey authorizes release of one share. The private key stays inside the key-service enclave. The share is re-encrypted to the verified application enclave."
-        );
-    }
+        .map(|cert| Cert::from_bytes(cert.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(Ctx::new("invalid local certificate"))?;
+    let pq_shares = hybrid
+        .is_some()
+        .then(|| pq_shares_needed(threshold, options.classical_holders.len()))
+        .transpose()?;
+    let keymaker = endpoint.as_deref().map_or_else(
+        || "the hosted Keymaker".to_owned(),
+        |url| format!("the Keymaker at {url}"),
+    );
+    eprintln!(
+        "{}\n",
+        creation_summary(
+            options.name.as_deref(),
+            (threshold, count),
+            &keymaker,
+            &holder_rows(&local_certs, &participants, &members, hybrid.as_ref()),
+            pq_shares,
+        )
+    );
     for warning in &holder_warnings {
         eprintln!("{warning}");
-    }
-    if let Some(selection) = &hybrid {
-        let scope = match selection.scope {
-            ApplicationScope::Standalone => "standalone".to_owned(),
-            ApplicationScope::Organization { organization_id } => {
-                format!("organization {}", Uuid::from_bytes(organization_id))
-            }
-        };
-        eprintln!("Profile {} · {scope}", v2::CRYPTO_PROFILE);
-        for holder in &selection.holders {
-            let ExpectedHolder::Pgp(holder) = holder else {
-                eprintln!("  {V2_PASSKEY_LABEL}");
-                continue;
-            };
-            let kind = if matches!(holder, Holder::Hybrid { .. }) {
-                "Hybrid"
-            } else {
-                "Classical"
-            };
-            eprintln!(
-                "  {kind} storage subkey {}",
-                hex::encode(holder.encryption_key().fingerprint())
-            );
-        }
-        eprintln!(
-            "{}",
-            remaining_pq_shares(
-                threshold,
-                options.classical_holders.len(),
-                count > certificates.len()
-            )?
-        );
     }
     if interactive
         && !prompt::confirm("Create this quorum? [y/N] ")
@@ -1487,12 +1479,9 @@ async fn run_inner(
     save_policy_if_absent(saved_policy_path, &policy_text, &policy)?;
     fs::write(".caution/quorum-bundle.json", &json)
         .with_context(Ctx::new("unable to save proofed bundle"))?;
-    output::status("Saved .caution/quorum-bundle.json and .caution/keymaker-pcr-policy.json");
-    if let LoadedBundle::V2(bundle) = &loaded {
-        for line in passkey_holder_lines(&bundle.data().keyring) {
-            output::status(line);
-        }
-    }
+    output::status(
+        "✓ Saved .caution/quorum-bundle.json and .caution/keymaker-pcr-policy.json\nCheck it with: caution secret inspect",
+    );
     if !output::is_tty_stdout() {
         output::data(&json).with_context(Ctx::new("unable to output bundle"))?;
     }

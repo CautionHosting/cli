@@ -248,16 +248,27 @@ fn creation_summary_uses_names_custody_and_fingerprints() {
         pgp_key_id: Some(member.pgp_keys[0].id),
         primary_fingerprint: Some(member.pgp_keys[0].fingerprint.clone()),
     };
+    let summary = |participant: Participant| {
+        let rows = holder_rows(&[], &[participant], std::slice::from_ref(&member), None);
+        creation_summary(None, (1, 1), "the hosted Keymaker", &rows, None)
+    };
     assert_eq!(
-        participant_summary(&member, &participant),
-        format!("alice · External PGP · {}", member.pgp_keys[0].fingerprint)
+        summary(participant.clone()),
+        format!(
+            "New quorum: classical, 1 of 1 holders required, created by the hosted Keymaker\n\n\
+             HOLDER  APPROVES WITH  CERTIFICATE\n\
+             alice   External PGP   {}",
+            member.pgp_keys[0].fingerprint
+        )
     );
     participant.key_source = "caution_backed_pgp";
     participant.pgp_key_id = None;
     participant.primary_fingerprint = None;
     assert_eq!(
-        participant_summary(&member, &participant),
-        "alice · Passkey · Caution Enclave-held key"
+        summary(participant),
+        "New quorum: classical, 1 of 1 holders required, created by the hosted Keymaker\n\n\
+         HOLDER  APPROVES WITH\n\
+         alice   Passkey"
     );
     let menu = pgp_selection_menu(&member);
     assert!(menu.starts_with("Select PGP key for alice:"));
@@ -1278,15 +1289,36 @@ fn profile_defaults_to_classical() {
 }
 
 #[test]
-fn prints_remaining_pq_shares() {
+fn creation_summary_says_how_many_pq_shares_an_unlock_needs() {
+    let row = |name: &str, approval: &str, share: &str| -> HolderRow {
+        let certificate = (approval == "External PGP").then(|| "AB".repeat(20));
+        let [name, approval, share] = [name, approval, share].map(|cell| Some(cell.to_owned()));
+        [name, approval, share, certificate]
+    };
+    let card = row("Holder 1", "External PGP", "Classical");
+    let summary = |rows: &[HolderRow], needed| {
+        creation_summary(
+            Some("db\u{202e}"),
+            (2, rows.len()),
+            "the Keymaker at https://k",
+            rows,
+            Some(needed),
+        )
+    };
     assert_eq!(
-        remaining_pq_shares(3, 1, false).unwrap(),
-        "An attacker who breaks every classical key still needs 2 of the post-quantum shares."
+        summary(&[card.clone(), row("bob", "Passkey", "Post-quantum")], 1),
+        format!(
+            "New quorum db\\u{{202e}}: post-quantum, 2 of 2 holders required, created by the Keymaker at https://k\n\n\
+             HOLDER    APPROVES WITH  SHARE         CERTIFICATE\n\
+             Holder 1  External PGP   Classical     {}\n\
+             bob       Passkey        Post-quantum\n\n\
+             Every unlock needs at least 1 post-quantum share.\n\
+             Passkey approvals use P-256, which is not post-quantum.",
+            "AB".repeat(20)
+        )
     );
-    assert_eq!(
-        remaining_pq_shares(3, 1, true).unwrap(),
-        "For stored shares, an attacker who breaks every classical key still needs 2 of the post-quantum shares. Passkey approvals use P-256, which is not post-quantum: an attacker who breaks it could forge an approval."
-    );
+    let pgp_only = summary(&[card, row("al", "External PGP", "Post-quantum")], 2);
+    assert!(pgp_only.ends_with("Every unlock needs at least 2 post-quantum shares."));
 }
 
 #[test]

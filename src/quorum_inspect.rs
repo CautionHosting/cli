@@ -347,7 +347,10 @@ fn summary(
 }
 
 /// Left-aligned columns, two spaces apart. A column without a value in any row is left out.
-fn table<const N: usize>(headers: [&str; N], rows: &[[Option<String>; N]]) -> Vec<String> {
+pub(crate) fn table<const N: usize>(
+    headers: [&str; N],
+    rows: &[[Option<String>; N]],
+) -> Vec<String> {
     let mut lines = vec![String::new(); rows.len() + 1];
     for (column, header) in headers.into_iter().enumerate() {
         if rows.iter().all(|row| row[column].is_none()) {

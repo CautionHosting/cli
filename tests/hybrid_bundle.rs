@@ -996,8 +996,8 @@ mod passkey_creation {
         use super::*;
         use keymaker_models::generate_quorum::v2::{ApplicationScope, Holder};
 
-        const PASSKEY: &str = "Passkey (post-quantum share)";
-        const APPROVALS: &str = "Passkey approvals use P-256, which is not post-quantum: an attacker who breaks it could forge an approval.";
+        const APPROVALS: &str = "Passkey approvals use P-256, which is not post-quantum.";
+        const SAVED: &str = "✓ Saved .caution/quorum-bundle.json and .caution/keymaker-pcr-policy.json\nCheck it with: caution secret inspect";
 
         fn stored(
             data: keymaker_models::generate_quorum::v2::GenerateQuorumResponse,
@@ -1027,20 +1027,16 @@ mod passkey_creation {
             .await;
             let stderr = run.stderr();
             assert!(run.output.status.success(), "{stderr}");
-            // Once per holder in the plan, and once per holder in the created bundle.
-            assert_eq!(stderr.matches(PASSKEY).count(), 4, "{stderr}");
+            for line in [
+                "post-quantum, 2 of 2 holders required, created by the hosted Keymaker\n",
+                "HOLDER  APPROVES WITH  SHARE\nalice   Passkey        Post-quantum\nbob     Passkey        Post-quantum\n",
+                "Every unlock needs at least 2 post-quantum shares.\n",
+                APPROVALS,
+                SAVED,
+            ] {
+                assert!(stderr.contains(line), "{line}: {stderr}");
+            }
             assert!(!stderr.contains("Classical"), "{stderr}");
-            assert!(
-                stderr.contains("For stored shares, an attacker who breaks every classical key still needs 2 of the post-quantum shares."),
-                "{stderr}"
-            );
-            assert!(stderr.contains(APPROVALS), "{stderr}");
-            assert!(
-                stderr.contains(&format!(
-                    "Key-service generation 2, as stated in the bundle. {UNCHECKED}"
-                )),
-                "{stderr}"
-            );
             assert!(run.saved().unwrap().contains("service_generation"));
 
             let inspect = command(
@@ -1095,23 +1091,18 @@ mod passkey_creation {
             .await;
             let stderr = run.stderr();
             assert!(run.output.status.success(), "{stderr}");
-            assert_eq!(stderr.matches(PASSKEY).count(), 2, "{stderr}");
-            assert_eq!(
-                stderr.matches("Classical storage subkey").count(),
-                1,
-                "{stderr}"
-            );
-            assert_eq!(
-                stderr.matches("Hybrid storage subkey").count(),
-                1,
-                "{stderr}"
-            );
-            assert!(
-                stderr.contains("For stored shares, an attacker who breaks every classical key still needs 1 of the post-quantum shares."),
-                "{stderr}"
-            );
-            assert!(stderr.contains(APPROVALS), "{stderr}");
-            assert!(stderr.contains("Key-service generation 7"), "{stderr}");
+            let hybrid_fp = hybrid.fingerprint().to_hex();
+            for line in [
+                "HOLDER  APPROVES WITH  SHARE         CERTIFICATE\n",
+                &format!("carol   External PGP   Classical     {card_fp}\n"),
+                "bob     Passkey        Post-quantum\n",
+                &format!("alice   External PGP   Post-quantum  {hybrid_fp}\n"),
+                "Every unlock needs at least 1 post-quantum share.\n",
+                APPROVALS,
+                SAVED,
+            ] {
+                assert!(stderr.contains(line), "{line}: {stderr}");
+            }
         }
 
         /// The Platform's answer is proofed, but it is not the quorum that was asked for.
