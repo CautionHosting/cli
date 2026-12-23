@@ -871,6 +871,7 @@ async fn downloaded_bundles_require_explicit_noninteractive_holder() {
         qr: false,
         access_token: None,
         workdir: Some(work.clone()),
+        waiting: None,
     };
     for name in ["webauthn.json", "mixed.json"] {
         let error = crate::secrets::send_shard(
@@ -1430,6 +1431,7 @@ async fn hybrid_failure_does_not_retry_v1() {
             qr: false,
             access_token: Some("test-token".into()),
             workdir: None,
+            waiting: None,
         };
         let mut opts = options(vec![]);
         opts.threshold = Some(2);

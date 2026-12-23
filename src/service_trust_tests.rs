@@ -11,6 +11,7 @@ fn client(root: &Path, platform: &str) -> ApiClient {
         qr: false,
         access_token: None,
         workdir: None,
+        waiting: None,
     }
 }
 fn record(platform: &str, service: Service) -> Record {

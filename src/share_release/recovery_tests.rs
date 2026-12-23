@@ -334,6 +334,7 @@ mod synthetic {
             qr: case.qr,
             access_token: None,
             workdir: None,
+            waiting: None,
         };
         let options = Options {
             recryptor_url: Some(url),

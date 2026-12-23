@@ -1390,6 +1390,7 @@ mod tests {
             qr: false,
             access_token: token.then(|| "test-token".into()),
             workdir: Some(directory.to_path_buf()),
+            waiting: None,
         }
     }
 

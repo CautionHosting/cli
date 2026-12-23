@@ -2235,6 +2235,7 @@ pub(crate) async fn signed_request_qr(
 
     let (fido2_response, challenge_id) = poll_result?;
     output::verbose(client.verbose, "Sending QR-signed request");
+    let _waiting = client.wait_spinner();
 
     // Step 4: Send the actual request with the FIDO2 assertion from the phone
     let response = client

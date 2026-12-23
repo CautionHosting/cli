@@ -1559,6 +1559,7 @@ mod tests {
             qr: false,
             access_token: None,
             workdir: None,
+            waiting: None,
         }
     }
 

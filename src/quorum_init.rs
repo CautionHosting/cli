@@ -9,7 +9,11 @@
     reason = "generated {Error}Ctx mirrors trip redundant_field_names"
 )]
 
-use crate::{ApiClient, output, prompt};
+use crate::{
+    ApiClient,
+    output::{self, Spinner, SpinnerStyle},
+    prompt,
+};
 use clap::Args;
 use dterror::{BoxError, CtxError, Location, ResultExt};
 use keymaker_models::generate_quorum::{
@@ -97,6 +101,9 @@ impl InitError {
     }
 }
 use InitErrorCtx as Ctx;
+
+/// Shown between the approval and the answer.
+const GENERATING: &str = "Generating the quorum in Keymaker's enclave, usually under 30 seconds…";
 
 /// What this CLI cannot tell about the passkey holders of a V2 bundle.
 pub(crate) const V2_PASSKEY_UNCHECKED: &str = "This CLI does not check the key-service generation, that the key service issued the passkey holders' certificates, or whose passkey credentials the bundle lists.";
@@ -1355,6 +1362,7 @@ async fn run_inner(
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .with_context(Ctx::new("unable to create Keymaker client"))?;
+        let _waiting = Spinner::new(GENERATING, SpinnerStyle::Processing);
         let response = http
             .post([url.as_str(), "/generate_quorum"].concat())
             .json(&request)
@@ -1391,6 +1399,7 @@ async fn run_inner(
             .with_context(Ctx::new("create hosted generation client"))?;
         let generation = ApiClient {
             client: http,
+            waiting: Some(GENERATING),
             ..client.clone()
         };
         let response = generation

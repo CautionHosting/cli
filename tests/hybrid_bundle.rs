@@ -319,8 +319,8 @@ async fn unverified_v2_inspection_is_display_only() {
     let text = String::from_utf8_lossy(&display.stderr);
     assert!(display.status.success(), "{text}");
     assert!(text.contains("UNVERIFIED") && text.contains("hybrid-openpgp-v1"));
-    assert!(text.contains("Hybrid subkey") && text.contains("Classical subkey"));
-    assert!(text.contains("Bundle hash:") && !text.contains("Proof verified"));
+    assert!(text.contains("  Post-quantum  ") && text.contains("  Classical  "));
+    assert!(text.contains("Bundle hash") && !text.contains("Proof verified"));
     assert!(!text.contains("does not check"), "{text}");
     assert!(!inspect().output().await.unwrap().status.success());
     assert_eq!(fs::read_to_string(path).unwrap(), envelope.to_string());
@@ -336,7 +336,10 @@ async fn verified_v2_recipient_reaches_secret_encrypt_and_inspect() {
     let GenerateQuorumBundle::V2(bundle) = response.data else {
         panic!("V2 fixture")
     };
-    for args in [["secret", "encrypt"], ["quorum", "inspect"]] {
+    for args in [
+        ["secret", "encrypt"].as_slice(),
+        &["quorum", "inspect", "--verbose"],
+    ] {
         let result = command(
             Path::new(env!("CARGO_BIN_EXE_caution")),
             work.path(),
@@ -1052,7 +1055,12 @@ mod passkey_creation {
             .unwrap();
             let text = String::from_utf8_lossy(&inspect.stderr);
             assert!(inspect.status.success(), "{text}");
-            assert!(text.contains("2 of 2 holders · 2 Passkey"), "{text}");
+            assert!(text.contains("2 of 2 holders required"), "{text}");
+            assert_eq!(text.matches("Passkey (any of 2)").count(), 2, "{text}");
+            assert!(
+                text.contains("Not checked: whose passkeys the bundle lists"),
+                "{text}"
+            );
             assert!(!text.contains("Classical"), "{text}");
         }
 
@@ -1231,46 +1239,66 @@ fn write_v2_passkey_fixture() {
 async fn inspection_lists_v2_passkey_holders() {
     let work = project();
     fs::write(work.path().join(".caution/quorum-bundle.json"), V2_PASSKEY).unwrap();
-    let output = command(
-        Path::new(env!("CARGO_BIN_EXE_caution")),
-        work.path(),
-        "http://127.0.0.1:1",
-    )
-    .args(["quorum", "inspect", "--unverified"])
-    .output()
-    .await
-    .unwrap();
-    let text = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{text}");
-    assert!(
-        text.contains("2 of 3 holders · 2 External PGP · 1 Passkey"),
-        "{text}"
-    );
-    let lines: Vec<_> = text.lines().collect();
-    let row = lines
-        .iter()
-        .position(|line| line.starts_with("Holder 1"))
+    let inspect = async |verbose: &[&str]| {
+        let output = command(
+            Path::new(env!("CARGO_BIN_EXE_caution")),
+            work.path(),
+            "http://127.0.0.1:1",
+        )
+        .args(verbose)
+        .args(["quorum", "inspect", "--unverified"])
+        .output()
+        .await
         .unwrap();
-    // The number of credentials, never the credentials.
-    assert!(
-        lines[row].contains("Passkey") && lines[row].ends_with("  2"),
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{text}");
+        // The number of credentials, never the credentials.
+        assert!(!text.contains("synthetic credential"), "{text}");
+        text
+    };
+
+    let text = inspect(&[]).await;
+    assert!(text.contains("Profile    Post-quantum\nQuorum     2 of 3 holders required"));
+    let table: Vec<Vec<_>> = text
+        .lines()
+        .skip_while(|line| !line.starts_with("HOLDER"))
+        .take(4)
+        .map(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .collect();
+    let columns: Vec<_> = table.iter().map(|row| row[..3].to_vec()).collect();
+    assert_eq!(
+        columns,
+        [
+            ["HOLDER", "APPROVES WITH", "SHARE"],
+            ["Holder 1", "Passkey (any of 2)", "Post-quantum"],
+            ["Holder 2", "External PGP", "Post-quantum"],
+            ["Holder 3", "External PGP", "Classical"],
+        ],
         "{text}"
     );
+    // Nothing in an unverified bundle is checked, so no single gap is named.
+    assert!(!text.contains("Not checked"), "{text}");
+    for detail in [UNCHECKED, "algorithm 35", "generation", "hybrid-openpgp-v1"] {
+        assert!(!text.contains(detail), "{detail}: {text}");
+    }
+
+    let text = inspect(&["--verbose"]).await;
+    assert!(!text.contains("ot check"), "{text}");
+    let key = |holder: &str| {
+        let name = format!("  Key of {holder}");
+        text.lines().find(|line| line.starts_with(&name)).unwrap()
+    };
+    assert!(key("Holder 1").contains("(algorithm 35)"), "{text}");
     assert!(
-        lines[row + 1].contains("Passkey (post-quantum share) subkey"),
+        key("Holder 1").ends_with(" · key service generation 2"),
         "{text}"
     );
-    assert!(lines[row + 1].contains("algorithm 35"), "{text}");
-    assert!(
-        lines[row + 2].contains("Key-service generation 2, as stated in the bundle"),
-        "{text}"
-    );
-    assert!(
-        lines[row + 3].starts_with("Holder 2") && lines[row + 4].contains("Hybrid subkey"),
-        "{text}"
-    );
-    assert!(lines[row + 6].contains("Classical subkey"), "{text}");
-    assert_eq!(text.matches("Classical").count(), 1, "{text}");
-    assert_eq!(text.matches(UNCHECKED).count(), 1, "{text}");
-    assert!(!text.contains("synthetic credential"), "{text}");
+    for holder in ["Holder 2", "Holder 3"] {
+        assert!(!key(holder).contains("generation"), "{text}");
+    }
 }

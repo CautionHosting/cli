@@ -120,6 +120,7 @@ async fn deployment_release_resolves_exact_target_trust_and_bundle() {
         qr: false,
         access_token: None,
         workdir: Some(work.clone()),
+        waiting: None,
     };
     let app = uuid::Uuid::new_v4();
     let (live, candidate, gone) = (

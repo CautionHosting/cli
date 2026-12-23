@@ -1618,6 +1618,8 @@ struct ApiClient {
     /// organization and skips interactive login (docs/access-tokens-spec.md).
     access_token: Option<String>,
     workdir: Option<PathBuf>,
+    /// Shown while the server works on an approved request, for requests that take a while.
+    waiting: Option<&'static str>,
 }
 
 #[derive(Debug, thiserror::Error, CtxError)]
@@ -2468,6 +2470,7 @@ impl ApiClient {
             qr,
             access_token,
             workdir,
+            waiting: None,
         })
     }
 
@@ -3558,6 +3561,12 @@ enclave "default" {{
         }
     }
 
+    /// Cleared when dropped.
+    fn wait_spinner(&self) -> Option<output::Spinner> {
+        self.waiting
+            .map(|message| output::Spinner::new(message, output::SpinnerStyle::Processing))
+    }
+
     async fn signed_request(
         &self,
         session_id: &str,
@@ -3572,6 +3581,7 @@ enclave "default" {{
         // session to request a signing challenge with.
         if self.access_token().is_some() {
             output::verbose(self.verbose, "Sending token-authenticated request");
+            let _waiting = self.wait_spinner();
             return self
                 .signed_operation_request(method, path)
                 .header("Content-Type", "application/json")
@@ -3647,6 +3657,7 @@ enclave "default" {{
         let fido_response_b64 = general_purpose::URL_SAFE_NO_PAD.encode(&assertion.response_json);
 
         output::verbose(self.verbose, "Sending FIDO2-signed request");
+        let _waiting = self.wait_spinner();
 
         let response = self
             .signed_operation_request(method, path)
@@ -5524,6 +5535,7 @@ enclave "main" {{
             qr: false,
             access_token: None,
             workdir: None,
+            waiting: None,
         }
     }
 

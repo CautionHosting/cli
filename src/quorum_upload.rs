@@ -199,6 +199,7 @@ mod tests {
             qr: false,
             access_token: None,
             workdir: None,
+            waiting: None,
         };
         let fixture: Value =
             serde_json::from_str(include_str!("../tests/fixtures/v1-contract.json")).unwrap();
@@ -288,6 +289,7 @@ mod tests {
                 qr: true,
                 access_token: None,
                 workdir: None,
+                waiting: None,
             };
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             // Upload orchestration only: mock QR approval, no proof/authentication bypass in run().

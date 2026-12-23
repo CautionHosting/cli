@@ -1176,6 +1176,7 @@ sys.exit(int((root/('execute-status' if execute else 'preview-status')).read_tex
                 qr: false,
                 access_token: None,
                 workdir: None,
+                waiting: None,
             };
             let runner = DockerRunner::new(
                 executable,

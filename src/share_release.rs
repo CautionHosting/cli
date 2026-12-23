@@ -1230,6 +1230,7 @@ mod holder_selection_tests {
                 qr: false,
                 access_token: Some("test-token".into()),
                 workdir: None,
+                waiting: None,
             };
             if saved {
                 std::fs::write(&client.config_path, json!({"session_id":"other-org", "expires_at":"2099-01-01T00:00:00Z","server_url":base_url}).to_string()).unwrap();
@@ -1275,6 +1276,7 @@ mod holder_selection_tests {
             qr: false,
             access_token: None,
             workdir: None,
+            waiting: None,
         };
         assert_eq!(
             lookup_names(&client, &json!({})).await,
@@ -1334,6 +1336,7 @@ mod holder_selection_tests {
             qr: false,
             access_token: None,
             workdir: None,
+            waiting: None,
         };
         std::fs::write(&client.config_path, json!({"session_id":"secret", "expires_at":"2099-01-01T00:00:00Z", "server_url":base_url}).to_string()).unwrap();
         let server = std::thread::spawn(move || {
@@ -1377,6 +1380,7 @@ mod holder_selection_tests {
             qr: false,
             access_token: None,
             workdir: None,
+            waiting: None,
         };
         assert!(holder_names(&client, &json!({})).await.is_empty());
         std::fs::write(&client.config_path, json!({"session_id":"test", "expires_at":"2099-01-01T00:00:00Z", "server_url":base_url}).to_string()).unwrap();
