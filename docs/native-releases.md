@@ -2,7 +2,7 @@
 
 These targets do not sign, tag, upload or install binaries. The quick installer
 uses its own per-platform signatures, separate from the full
-[StageX release bundle](../README.md#release-verification-and-reproduction).
+[StageX release bundle](installation.md#release-verification-and-reproduction).
 For development, keep using `make install-cli` with the host toolchain.
 
 ## Build from the same clean commit on each runner

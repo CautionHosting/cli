@@ -47,5 +47,5 @@ separate from application trust. Use `caution verify` for the application, or
 `caution verify -d <deployment-id>` for a particular deployment.
 
 See [quorum creation](org-user-quorums.md) and [holder approval](share-recovery.md)
-for using that trust. See [release verification](../README.md#release-verification-and-reproduction)
+for using that trust. See [release verification](installation.md#release-verification-and-reproduction)
 for checking CLI release bundles.
