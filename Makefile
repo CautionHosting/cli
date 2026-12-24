@@ -86,3 +86,13 @@ reproduce reproduce-cli:
 clean:
 	$(CARGO) clean
 	rm -rf $(OUT_DIR)
+
+# Synthetic evidence is confined to the test process. Never install this build.
+.PHONY: test-release-local test-smartcard
+test-release-local test-smartcard:
+	@if [ "$@" = test-smartcard ]; then \
+		test -t 0 || { echo "Run test-smartcard in an interactive terminal" >&2; exit 1; }; \
+		test -f "$$CARD_CERT" || { echo "Set CARD_CERT to the card's public OpenPGP certificate" >&2; exit 1; }; \
+	fi
+	CAUTION_UNSAFE_KEY_SERVICE_E2E=1 $(CARGO) test --locked -p cli --lib --features e2e-testing-unsafe \
+		secrets::local_release::$(if $(filter test-smartcard,$@),smartcard,software) -- --ignored --exact --nocapture

@@ -66,3 +66,35 @@ again before retrying. An explicit deployment uses its own saved trust file and
 bundle. See [service verification](public-components.md#cli-discovery-and-client-trust).
 For an existing unversioned bundle, follow [legacy V0 import](legacy-v0.md) and
 use `--allow-legacy` on each release.
+
+## Test OpenPGP recovery locally
+
+Run `make test-release-local` for an automated test with a disposable software
+keyring. For hardware, connect a test OpenPGP card with signing and encryption
+keys and make sure the host PC/SC service is available. From an interactive
+terminal, pass the matching **public** certificate, including its subkeys.
+
+```sh
+make test-smartcard CARD_CERT=/path/to/holder-public.asc
+```
+
+If the certificate is in GnuPG, export it with
+`gpg --armor --export FULL_FINGERPRINT > holder-public.asc`.
+Check the displayed fingerprint. Follow the local PIN and touch prompts for
+decryption and signing. Incorrect PIN entries can consume real card retries.
+Never put the PIN in a command or environment variable.
+
+If Locksmith reports “selected holder's smartcard is not connected” with the
+right card inserted, another application may have exclusive access. On macOS,
+finish any GnuPG card operations, run `gpgconf --kill scdaemon` to release
+GnuPG’s connection, then retry `make test-smartcard` directly. GnuPG restarts
+the helper on demand, so running `gpg --card-status` in between can reclaim
+the reader.
+
+Both targets create a random one-holder V1 quorum and start Locksmith on
+an ephemeral loopback port. They check that the normal CLI preflight rejects
+synthetic evidence, then exercise CLI holder selection and the Locksmith
+sender with the test policy. Success requires an accepted signed share over
+X-Wing and recovery of the original random secret. The tests run in a Rust
+test process and skip platform API lookup, real Nitro evidence and deployment.
+They require no Caution login. Keep `e2e-testing-unsafe` out of release builds.

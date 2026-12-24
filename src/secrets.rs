@@ -3309,3 +3309,7 @@ UNREQUESTED=nope\n",
 #[cfg(test)]
 #[path = "send_shard_tests.rs"]
 mod send_shard_tests;
+
+#[cfg(all(test, feature = "e2e-testing-unsafe"))]
+#[path = "local_release.rs"]
+mod local_release;
