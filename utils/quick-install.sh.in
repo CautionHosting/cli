@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Caution SEZC
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+# Generated for one reviewed release. Run only if you trust the script's origin.
+# Keep execution inside a function so a truncated download cannot start installation.
+install_caution() (
+    set -eu
+    umask 077
+    export LC_ALL=C
+    fail() { printf 'caution: %s\n' "$*" >&2; exit 1; }
+    commit='@COMMIT@'
+    signer='@SIGNER@'
+    base="https://git.caution.co/public/cli/releases/download/native-$commit"
+    case $(uname -s) in
+        Linux) os=linux ;;
+        Darwin) os=macos ;;
+        *) fail 'Supported systems: Linux and macOS.' ;;
+    esac
+    case $(uname -m) in
+        x86_64|amd64) arch=x86_64 ;;
+        arm64|aarch64) arch=arm64 ;;
+        *) fail 'Supported architectures: x86_64 and ARM64.' ;;
+    esac
+    name="caution-$os-$arch"
+    command -v gpg >/dev/null || fail 'Install GnuPG (gpg) before using quick install.'
+    command -v curl >/dev/null || fail 'Install curl before using quick install.'
+    case ${HOME:-} in /*) ;; *) fail 'An absolute HOME directory is required.' ;; esac
+    bin=$HOME/.local/bin
+    mkdir -p "$bin"
+    work=$(mktemp -d "$bin/.caution-install.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cd "$work"
+    fetch() {
+        curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 300 --output "$1" "$base/$1" </dev/null ||
+            fail "Could not download $1. Check your connection and release availability for $os/$arch."
+    }
+    mkdir gnupg
+    # Use a short relative path even with long home directory names.
+    pgp() { gpg --no-options --homedir ./gnupg --batch --no-auto-key-retrieve "$@"; }
+    pgp --quiet --import <<'CAUTION_KEY'
+@PUBLIC_KEY@
+CAUTION_KEY
+    fetch "$name.manifest"
+    fetch "$name.manifest.asc"
+    pgp --status-fd 1 --verify "$name.manifest.asc" "$name.manifest" >status </dev/null ||
+        fail 'Invalid release signature. Nothing installed.'
+    awk -v pin="$signer" '
+        $1 == "[GNUPG:]" && $2 == "VALIDSIG" { count++; if ($NF == pin) good++ }
+        $1 == "[GNUPG:]" && $2 ~ /^(EXPKEYSIG|EXPSIG|REVKEYSIG|BADSIG|ERRSIG)$/ { bad=1 }
+        END { exit !(count == 1 && good == 1 && !bad) }' status ||
+        fail 'Expected one valid signature from the pinned release signer.'
+    fetch "$name"
+    if command -v sha256sum >/dev/null; then
+        hash=$(sha256sum "$name")
+    else
+        hash=$(shasum -a 256 "$name")
+    fi
+    printf '%s  %s  %s\n' "${hash%% *}" "$name" "$commit" >expected
+    cmp -s expected "$name.manifest" || fail 'Wrong checksum, platform or release commit. Nothing installed.'
+    [ ! -d "$bin/caution" ] && [ ! -L "$bin/caution" ] || fail "Refusing to replace directory or symlink: $bin/caution"
+    chmod 755 "$name"
+    mv -f "$name" "$bin/caution"
+    printf 'Installed %s (%s) at %s/caution\n' "$name" "$commit" "$bin"
+    case ":$PATH:" in *":$bin:"*) ;; *) printf '%s\n' 'Add to your shell profile: export PATH="$HOME/.local/bin:$PATH"' ;; esac
+)
+install_caution

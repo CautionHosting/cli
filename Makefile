@@ -39,7 +39,7 @@ build-stagex:
 	install -m 0755 "$(OUT_DIR)/stagex/caution" "$(OUT_DIR)/$(BINARY)"
 
 # Exercise the local crates explicitly, including their unit/integration tests.
-test: test-install test-release test-build-host
+test: test-install test-release test-build-host test-native
 	$(CARGO) test --locked -p cli $(CARGO_FEATURES)
 	$(CARGO) test --locked --manifest-path crates/caution-config/Cargo.toml
 	$(CARGO) test --locked --manifest-path crates/environment-heuristics/Cargo.toml
@@ -86,3 +86,18 @@ reproduce reproduce-cli:
 clean:
 	$(CARGO) clean
 	rm -rf $(OUT_DIR)
+
+# Native quick-install assets are separate from the reproducible StageX bundle.
+.PHONY: build-native sign-native quick-installer test-native
+build-native:
+	python3 -B utils/build_native.py
+
+sign-native:
+	python3 -B utils/native_release.py sign
+
+quick-installer:
+	python3 -B utils/native_release.py installer
+
+test-native:
+	python3 -B -m unittest discover -s tests -p test_build_native.py
+	python3 -B -m unittest discover -s tests -p test_quick_install.py
