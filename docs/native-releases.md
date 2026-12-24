@@ -1,8 +1,95 @@
 # Quick-install release builds
 
-These targets do not sign, tag, upload or install binaries. The quick installer
-uses its own per-platform signatures, separate from the full
-[StageX release bundle](installation.md#release-verification-and-reproduction).
+## One-command release
+
+Run `make release-all` from a clean checkout of the reviewed commit on a
+trusted **Linux x86_64** release machine. This publishes Linux x86_64 and
+both macOS architectures. Linux ARM64 remains a separate build experiment.
+The command uses the native manifest format. The existing
+[StageX release bundle](installation.md#release-verification-and-reproduction)
+and its `make release` target remain separate.
+
+### Configure the release machine once
+
+Install Python 3.11+, Git, Make, the [host test dependencies](installation.md#prerequisites),
+Docker Buildx, Bash, GNU coreutils, binutils, curl, OpenSSH and GnuPG. Verify
+that GnuPG can sign with your approved key on the local smartcard. In an
+interactive shell set `export GPG_TTY=$(tty)` if your pinentry needs it.
+
+Create `~/.config/caution/release.toml` outside the checkout. Use
+`RELEASE_CONFIG=/path/to/release.toml` to select another file.
+
+```toml
+[release]
+signer = "REPLACE_WITH_APPROVED_FULL_PRIMARY_FINGERPRINT"
+token_file = "~/.config/caution/forgejo.token"
+
+[builders]
+macos = "cli-mac"
+
+[website]
+host = "cli-web"
+directory = "/usr/share/caddy/caution.co"
+```
+
+- Store only the Forgejo access token in the private file (`chmod 600`).
+  Scope it to the release repository with permission to read commits and
+  manage releases and tags. Publication targets `git.caution.co/public/cli`.
+- Configure the two SSH aliases in `~/.ssh/config` and independently check
+  their host keys before adding them to known_hosts. The command requires
+  batch SSH with strict host checking and disables agent forwarding.
+- The trusted Mac needs the [macOS prerequisites](#build-from-the-same-clean-commit-on-each-runner)
+  plus Rosetta for the Intel version check. Use a dedicated account with a
+  quiet non-interactive shell. Each build receives the archived source over
+  SSH, checks its SHA-256, builds in a temporary directory, runs `--version`
+  and returns the commit, target, archive and executable hashes with the binary.
+  This relies on the authenticated builder's integrity. A compromised builder
+  could also forge its own build results. Keep signing keys on the coordinator.
+- The website account needs write permission in the directory serving
+  `https://caution.co/install.sh`, Bash, flock, sha256sum, cmp, curl and
+  access to that URL. Use a restricted deployment account. The command
+  replaces only `install.sh`. Keep that file out of unrelated website syncs.
+
+### Run and recover
+
+```sh
+make release-all             # build, review, sign, publish and verify
+```
+
+For a rehearsal, run `make release-all DRY_RUN=1` instead. It needs only
+the builders section. It runs the suite and all three real builds, including
+the Linux static ELF and OpenPGP round trip checks. It stops before release
+signing, Forgejo writes or website access. Tests use disposable signing keys.
+
+Artifacts and the local progress file live under `out/release/<full-commit>/`.
+Use a fresh destination for a new run. To promote a rehearsal or continue
+after an interruption, run `make release-all RESUME=1` with the same checkout
+and builders. Keep this directory private and trusted. Resume checks the
+source, executable headers, saved hashes, manifests, signer and signatures.
+It reruns tests and asks for approval again. It will stop on unexpected
+remote assets or an existing tag outside the saved run. Inspect ambiguous
+upload failures in Forgejo before proceeding. Never delete or retag a
+published release to work around an error.
+
+Review the printed commit, build hashes, signer and destinations. Type the
+requested commit prefix and follow the local GnuPG prompts. The command
+signs and verifies the three manifests, generates the pinned bootstrap and
+uploads nine assets to a Forgejo draft. It publishes the draft and checks the
+tag, downloads every asset anonymously and compares its digest. It runs the
+installer in disposable homes with platform selection simulated for each
+target, comparing installed bytes without running foreign executables.
+
+The website changes only after these checks pass. The deploy step checks
+the previous installer digest under a lock, stages the new file on the same
+filesystem and renames it into place. A failed public readback on the server
+restores the previous file. A final independent readback from the coordinator
+reports any remaining mismatch. A failed website check can leave a published
+Forgejo release. Resolve the cause and resume the same release. Remove the
+README preview notice separately after the first successful rollout.
+
+## Individual targets
+
+The following build targets never sign, tag, upload or install binaries.
 For development, keep using `make install-cli` with the host toolchain.
 
 ## Build from the same clean commit on each runner
@@ -62,7 +149,7 @@ or an assumed historical signer. The signing key can use a signing subkey.
 ```sh
 export NATIVE_SIGNER='<approved full primary fingerprint>'
 # Repeat for each reviewed binary, changing the filename.
-make sign-native NATIVE_BINARY="out/release/$(git rev-parse HEAD)/caution-linux-arm64"
+make sign-native NATIVE_BINARY="out/release/$(git rev-parse HEAD)/caution-linux-x86_64"
 make quick-installer
 ```
 
@@ -79,7 +166,7 @@ then compares the downloaded binary's hash, platform name and commit against
 it. It replaces the destination by rename on the same filesystem. It does not
 execute the downloaded binary. Existing symlinks and directories are refused.
 
-## Publish separately
+## Publish manually
 
 1. Run `make test-native` with GnuPG installed. Create a release in `public/cli`
    tagged `native-<full-commit>` at that commit. Upload each binary, its

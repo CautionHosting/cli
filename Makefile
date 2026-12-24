@@ -87,7 +87,11 @@ clean:
 	$(CARGO) clean
 	rm -rf $(OUT_DIR)
 
-# Quick-install release artifacts. These targets never sign or publish.
+# The individual build targets never sign or publish.
+.PHONY: release-all
+release-all:
+	python3 -B build/release/pipeline.py
+
 PLATFORMS := linux-amd64 linux-arm64 macos-amd64 macos-arm64
 .PHONY: $(addprefix build-,$(PLATFORMS)) build-linux build-macos sign-native quick-installer test-native
 build-linux: build-linux-amd64 build-linux-arm64
@@ -103,5 +107,6 @@ quick-installer:
 	python3 -B build/release/sign.py installer
 
 test-native:
+	python3 -B -m unittest discover -s tests -p test_pipeline.py
 	python3 -B -m unittest discover -s tests -p test_build_native.py
 	python3 -B -m unittest discover -s tests -p test_quick_install.py

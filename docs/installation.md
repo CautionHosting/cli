@@ -196,6 +196,7 @@ make build                   # Host release build
 make test                    # CLI and both local support crates
 make lint                    # Clippy, all targets, warnings denied
 make build-stagex            # Explicit pinned Linux/x86_64 musl build
+make release-all DRY_RUN=1   # Test the three-platform workflow from Linux x86_64
 make build-linux             # StageX amd64 and Nix ARM64 via Docker Buildx
 make build-macos             # Both macOS targets on Apple Silicon (rustup + Xcode tools + pkg-config)
 ```
