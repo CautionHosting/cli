@@ -110,3 +110,11 @@ test-native:
 	python3 -B -m unittest discover -s tests -p test_pipeline.py
 	python3 -B -m unittest discover -s tests -p test_build_native.py
 	python3 -B -m unittest discover -s tests -p test_quick_install.py
+
+# Experimental Open SDK build, separate from the signed native release matrix.
+.PHONY: build-macos-cross
+build-macos-cross:
+	$(DOCKER) buildx build --target export --provenance=false \
+		--build-arg CAUTION_CLI_GIT_SHA="$(CAUTION_CLI_GIT_SHA)" \
+		--output "type=local,dest=$(OUT_DIR)/osxcross" \
+		-f build/osxcross/Containerfile .

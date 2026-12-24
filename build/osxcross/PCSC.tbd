@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/PCSC.framework/Versions/A/PCSC'
+compatibility-version: 1.0.0
+exports:
+  - targets:         [ x86_64-macos, arm64-macos ]
+    symbols:         [ _SCardBeginTransaction, _SCardConnect, _SCardControl132,
+                       _SCardDisconnect, _SCardEndTransaction, _SCardEstablishContext,
+                       _SCardListReaders, _SCardReconnect, _SCardReleaseContext,
+                       _SCardTransmit, _g_rgSCardRawPci, _g_rgSCardT0Pci, _g_rgSCardT1Pci ]
+...

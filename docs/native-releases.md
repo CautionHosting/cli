@@ -87,6 +87,36 @@ reports any remaining mismatch. A failed website check can leave a published
 Forgejo release. Resolve the cause and resume the same release. Remove the
 README preview notice separately after the first successful rollout.
 
+## Experimental macOS cross-build on Linux
+
+From a clean checkout on Linux x86_64 with Git, Make and Docker Buildx, run
+
+```sh
+make build-macos-cross
+file out/osxcross/caution-macos-*
+```
+
+This builds both Intel and Apple Silicon binaries in one Linux container.
+The first run downloads Rust targets, Debian packages, [OSXCross](https://github.com/tpoechtrager/osxcross)
+and the [open SDK](https://github.com/tpoechtrager/osxcross-open-sdk/releases/tag/c5f472a).
+Cargo fetches the locked dependencies before the offline compile. No Mac,
+Apple SDK archive, signing key or Forgejo token is needed on the builder.
+
+The open SDK lacks PC/SC declarations. `build/osxcross/PCSC.tbd` supplies
+link-time symbols only. The build checks each binary's architecture and
+dependency on the macOS PC/SC framework. To check runtime behavior, copy
+each binary to a matching Mac and run it there, for example on Apple Silicon
+
+```sh
+./caution-macos-arm64 --version
+./caution-macos-arm64 --help
+```
+
+Compare the version with the checkout's short commit ID and exercise the
+smartcard workflow on a test setup before relying on these builds.
+This target produces no release manifest or release signatures and never
+publishes. `make release-all` still uses the native Mac builder.
+
 ## Individual targets
 
 The following build targets never sign, tag, upload or install binaries.

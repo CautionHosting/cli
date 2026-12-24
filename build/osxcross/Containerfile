@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+# SPDX-FileCopyrightText: 2026 Caution SEZC
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+# Experimental host-native Linux toolchain, with no Apple SDK or signing keys.
+FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS toolchain
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash build-essential ca-certificates clang llvm lld libclang-dev git perl pkg-config \
+    patch xz-utils bzip2 cpio python3 && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+ENV PATH="/usr/lib/llvm-19/bin:${PATH}"
+WORKDIR /opt/osxcross
+ADD --checksum=sha256:d13da0bb3f32f30c4540f1129b9fb57a3fa26f972d827c1de92d04a5e2588c57 https://codeload.github.com/tpoechtrager/osxcross/tar.gz/76d9dc15fec98fb87ec3dab9701251a8a37f3bd7 /tmp/osxcross.tar.gz
+ADD --checksum=sha256:e99d69b2f94c5cd5be9f51bd2aa52ac32c8e2ff452d3e39f8e1d61b2a1fe7f44 https://github.com/tpoechtrager/osxcross-open-sdk/releases/download/c5f472a/MacOSX15.5-open-sdk-c5f472a.tar.xz /tmp/MacOSX15.5-open-sdk-c5f472a.tar.xz
+RUN --network=none tar -xzf /tmp/osxcross.tar.gz --strip-components=1 && \
+    mv /tmp/MacOSX*.tar.xz tarballs/ && \
+    UNATTENDED=1 BUILD_FLAVOR=llvm ENABLE_REPLACEMENT_LIPO=0 DEFAULT_DEPLOYMENT_TARGET=12.0 ./build.sh
+ENV PATH="/opt/osxcross/target/bin:${PATH}" \
+    SDKROOT=/opt/osxcross/target/SDK/MacOSX15.5.sdk \
+    MACOSX_DEPLOYMENT_TARGET=12.0
+# Link declarations only. Both binaries must load the actual framework on macOS.
+COPY build/osxcross/PCSC.tbd ${SDKROOT}/System/Library/Frameworks/PCSC.framework/PCSC.tbd
+WORKDIR /build
+COPY build/osxcross/build.sh /opt/build-macos.sh
+RUN --network=none bash /opt/build-macos.sh probe
+
+FROM toolchain AS builder
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY .cargo .cargo
+COPY src src
+COPY crates crates
+COPY tests tests
+RUN cargo fetch --locked --target x86_64-apple-darwin --target aarch64-apple-darwin
+# Cargo also resolves Linux host dependencies during the offline cross-build.
+RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+ARG CAUTION_CLI_GIT_SHA
+ENV CAUTION_CLI_GIT_SHA=${CAUTION_CLI_GIT_SHA} SOURCE_DATE_EPOCH=1 CARGO_INCREMENTAL=0
+RUN --mount=type=cache,id=caution-osxcross,target=/build/target,sharing=locked --network=none bash /opt/build-macos.sh build
+
+FROM scratch AS export
+COPY --from=builder /export/ /
