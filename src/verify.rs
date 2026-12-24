@@ -2903,7 +2903,6 @@ async fn verify_result(
     let pcr_only = pcrs_file.is_some();
     let reproduction = if hosted {
         // Preserve the approved manifest exactly, including branch and archive URLs.
-        // The explicit --app-source-url path intentionally overrides those fields.
         let app = manifest
             .as_ref()
             .and_then(|m| m.app_source.as_ref())
@@ -2931,23 +2930,12 @@ async fn verify_result(
             .await
             .with_context(Ctx::build_and_get_pcrs())?
     } else if let Some(ref source_url) = app_source_url {
-        output::status(format!(
-            "\nBuilding from provided source URL: {}",
-            source_url
-        ));
         if let Some(ref m) = manifest {
-            let mut modified_manifest = m.clone();
-            let commit = m
-                .app_source
-                .as_ref()
-                .map(|s| s.commit.clone())
-                .unwrap_or_else(|| "HEAD".to_string());
-            modified_manifest.app_source = Some(enclave_builder::AppSource {
-                urls: vec![source_url.clone()],
-                commit,
-                branch: None,
-            });
-            build_and_get_pcrs(client, Some(modified_manifest), no_cache, None)
+            // The fetch location is not part of the measured deployment manifest.
+            let (published, source) = Box::pin(stage_fetch_override(m, source_url, client.verbose))
+                .await
+                .with_context(Ctx::stage_git_source())?;
+            build_and_get_pcrs(client, Some(published), no_cache, Some(&source))
                 .await
                 .with_context(Ctx::build_and_get_pcrs())?
         } else {
@@ -3195,6 +3183,39 @@ async fn build_local_docker_image(
 
 #[derive(Debug, thiserror::Error, CtxError)]
 enum StageGitSourceError {
+    #[error(
+        "--app-source-url requires a full application commit in the published manifest; use --from-tarball for an unpinned source [{location}]"
+    )]
+    MissingPin {
+        #[location]
+        location: Location,
+    },
+
+    #[error("invalid Git repository for --app-source-url [{location}]")]
+    InvalidOverride {
+        #[location]
+        location: Location,
+    },
+
+    #[error("could not run git {operation} for the source override [{location}]")]
+    RunGit {
+        operation: &'static str,
+        #[location]
+        location: Location,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error(
+        "git {operation} failed for --app-source-url (commit {commit}). {diagnostic} [{location}]"
+    )]
+    OverrideFailed {
+        diagnostic: &'static str,
+        operation: &'static str,
+        commit: String,
+        #[location]
+        location: Location,
+    },
     #[error("failed to locate Git repository [{location}]")]
     LocateRepo {
         #[location]
@@ -3284,6 +3305,118 @@ enum StageGitSourceError {
     },
 }
 
+// Git and remote helpers can echo credentials, headers or arbitrary server text.
+// Report only recognized causes, never raw stderr, even with --verbose.
+fn override_diagnostic(stderr: &[u8]) -> &'static str {
+    let error = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let contains = |patterns: &[&str]| patterns.iter().any(|pattern| error.contains(pattern));
+    if contains(&[
+        "authentication failed",
+        "permission denied (publickey",
+        "could not read username",
+        "could not read password",
+        "returned error: 401",
+        "returned error: 403",
+    ]) {
+        "Git authentication or authorization failed. Check your credentials and repository access."
+    } else if contains(&[
+        "certificate verification failed",
+        "ssl certificate problem",
+        "host key verification failed",
+    ]) {
+        "Git could not verify the server identity. Check the server certificate or SSH host key."
+    } else if contains(&[
+        "could not resolve",
+        "failed to connect",
+        "connection refused",
+        "timed out",
+        "network is unreachable",
+    ]) {
+        "Git could not reach the repository. Check the host name and network connection."
+    } else if contains(&[
+        "not our ref",
+        "couldn't find remote ref",
+        "unadvertised object",
+    ]) {
+        "The published commit is unavailable. Check that the mirror contains and serves this commit."
+    } else if contains(&[
+        "does not appear to be a git repository",
+        "repository not found",
+        "could not read from remote repository",
+    ]) {
+        "Git could not open the repository. Check the repository URL and your access permissions."
+    } else if contains(&[
+        "no space left on device",
+        "permission denied",
+        "read-only file system",
+    ]) {
+        "Check available disk space and filesystem permissions."
+    } else {
+        "Check your Git configuration and repository access."
+    }
+}
+
+/// Fetch exactly the published commit, independent of the mirror's branch names.
+/// Only the staged files and local cache identity depend on the override.
+async fn stage_fetch_override(
+    manifest: &enclave_builder::EnclaveManifest,
+    url: &str,
+    verbose: bool,
+) -> Result<(enclave_builder::EnclaveManifest, StagedSource), StageGitSourceError> {
+    use StageGitSourceErrorCtx as Ctx;
+    let commit = manifest
+        .app_source
+        .as_ref()
+        .map(|app| app.commit.as_str())
+        .filter(|commit| hosted_source::commit_valid(commit))
+        .ok_or_else(|| StageGitSourceError::MissingPin {
+            location: std::panic::Location::caller(),
+        })?;
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return Err(StageGitSourceError::InvalidOverride {
+            location: std::panic::Location::caller(),
+        });
+    }
+    output::status(format_args!(
+        "Fetching application commit {commit} from the supplied Git repository"
+    ));
+    let repo = tempfile::TempDir::new().with_context(Ctx::create_temp())?;
+    // Keep relative local repository paths relative to the caller's directory.
+    for (operation, args) in [
+        ("init", &["--bare"][..]),
+        ("fetch", &["--no-tags", "--depth=1", "--", url, commit][..]),
+    ] {
+        let mut git = git_command(&[]);
+        git.env("LC_ALL", "C")
+            .arg("--git-dir")
+            .arg(repo.path())
+            .arg(operation)
+            .args(args);
+        let result = tokio::process::Command::from(git)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .with_context(Ctx::run_git(operation))?;
+        if !result.status.success() {
+            return Err(StageGitSourceError::OverrideFailed {
+                diagnostic: override_diagnostic(&result.stderr),
+                operation,
+                commit: commit.to_owned(),
+                location: std::panic::Location::caller(),
+            });
+        }
+    }
+    // Archive by object ID, not FETCH_HEAD or the mirror's default branch.
+    let mut git = tokio::process::Command::new("git");
+    git.arg("--git-dir").arg(repo.path());
+    let mut source = archive_git_commit(git, commit.to_owned(), verbose).await?;
+    let mut key = Sha256::new();
+    key.update(url.as_bytes());
+    key.update(commit.as_bytes());
+    source.cache_key = format!("fetch-v1-{:x}", key.finalize());
+    Ok((manifest.clone(), source))
+}
+
 async fn stage_git_source(
     client: &ApiClient,
     requested_commit: Option<&str>,
@@ -3339,9 +3472,19 @@ async fn stage_git_source(
         .trim()
         .to_string();
 
-    let archive_output = tokio::process::Command::new("git")
+    let mut git = tokio::process::Command::new("git");
+    git.current_dir(repo_root);
+    archive_git_commit(git, commit, client.verbose).await
+}
+
+async fn archive_git_commit(
+    mut git: tokio::process::Command,
+    commit: String,
+    verbose: bool,
+) -> Result<StagedSource, StageGitSourceError> {
+    use StageGitSourceErrorCtx as Ctx;
+    let archive_output = git
         .args(["archive", "--format=tar.gz", &commit])
-        .current_dir(&repo_root)
         .output()
         .await
         .with_context(Ctx::archive_commit(commit.clone()))?;
@@ -3360,11 +3503,9 @@ async fn stage_git_source(
         .with_context(Ctx::extract())?;
 
     output::verbose(
-        client.verbose,
+        verbose,
         format!(
-            "Staged local Git commit {} from {} into {}",
-            commit,
-            repo_root.display(),
+            "Staged Git commit {commit} into {}",
             temp_dir.path().display()
         ),
     );
@@ -4724,6 +4865,126 @@ mod tests {
     use super::*;
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn mirror_fetch_respects_explicit_bare_repository_policy() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "verify::tests::mirror_fetch_preserves_the_published_builder_manifest",
+                "--nocapture",
+            ])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+            .env("GIT_CONFIG_VALUE_0", "explicit")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn mirror_diagnostics_never_echo_credentials() {
+        for (cause, expected) in [
+            ("Authentication failed", "credentials"),
+            ("SSL certificate problem", "certificate"),
+            ("Could not resolve host", "network"),
+            ("upload-pack: not our ref", "published commit"),
+            ("unknown failure", "Git configuration"),
+        ] {
+            let stderr = format!(
+                "fatal: {cause} for https://user:secret@example.org/?token=secret\nAuthorization: Bearer secret"
+            );
+            let diagnostic = override_diagnostic(stderr.as_bytes());
+            assert!(diagnostic.contains(expected));
+            assert!(!diagnostic.contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mirror_fetch_preserves_the_published_builder_manifest() {
+        let mirror = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let result = git_command(args)
+                .current_dir(mirror.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "mirror-only"]);
+        let commit = |content: &str| {
+            fs::write(mirror.path().join("source.txt"), content).unwrap();
+            git(&["add", "source.txt"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-m",
+                content,
+            ]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let pin = commit("published");
+        commit("newer mirror tip");
+        let mut manifest: enclave_builder::EnclaveManifest = serde_json::from_value(serde_json::json!({
+            "version":"1.0", "powered_by":"https://caution.co",
+            "app_source":{"urls":["https://original.invalid/app.git"],"branch":"main","commit":pin},
+            "framework_source":{"type":"git_archive","url":"https://example.org/framework.tar.gz","commit":"bb".repeat(20)},
+            "enclave_source":{"type":"git_archive","urls":["https://example.org/enclave.tar.gz"],"commit":"cc".repeat(20)}
+        })).unwrap();
+        let url = mirror.path().to_str().unwrap();
+        let (builder_manifest, staged) = stage_fetch_override(&manifest, url, false).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(staged.path.join("source.txt")).unwrap(),
+            "published"
+        );
+        assert!(!staged.path.join(".git").exists());
+        assert_eq!(
+            serde_json::to_value(&builder_manifest).unwrap(),
+            serde_json::to_value(&manifest).unwrap()
+        );
+        let app = builder_manifest.app_source.unwrap();
+        assert_eq!(app.urls, ["https://original.invalid/app.git"]);
+        assert_eq!(app.branch.as_deref(), Some("main"));
+        assert_eq!(app.commit, pin);
+        let alias = reqwest::Url::from_directory_path(mirror.path()).unwrap();
+        let (_, other) = stage_fetch_override(&manifest, alias.as_str(), false)
+            .await
+            .unwrap();
+        assert_ne!(staged.cache_key, other.cache_key);
+        assert!(staged.cache_key.starts_with("fetch-v1-"));
+        assert!(!staged.cache_key.contains(url));
+        let missing = mirror.path().join("secret-missing.git");
+        let Err(error) = stage_fetch_override(&manifest, missing.to_str().unwrap(), true).await
+        else {
+            panic!("missing repository unexpectedly fetched");
+        };
+        assert!(error.to_string().contains("repository URL"), "{error}");
+        assert!(!format!("{error:?}").contains("secret-missing"));
+        manifest.app_source.as_mut().unwrap().commit = "HEAD".into();
+        assert!(matches!(
+            stage_fetch_override(&manifest, url, false).await,
+            Err(StageGitSourceError::MissingPin { .. })
+        ));
+        manifest.app_source = None;
+        assert!(matches!(
+            stage_fetch_override(&manifest, url, false).await,
+            Err(StageGitSourceError::MissingPin { .. })
+        ));
+    }
 
     #[test]
     fn local_cache_keys_bind_locksmith_only_for_vault() {
