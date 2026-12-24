@@ -13,6 +13,31 @@ verifying those archives. Older platform checkouts are not an upgrade source.
 
 ## Installation
 
+**Quick install (preview, not yet published).** Once signed native releases
+and the installer are published, the proposed command is:
+
+```sh
+curl -qfsSL --proto '=https' https://caution.co/install.sh | sh
+```
+
+This requires `curl`, GnuPG (`gpg`) and `sha256sum` or `shasum`, not a compiler
+or Docker. The script selects a Linux or macOS binary for x86_64 or ARM64,
+checks its signed manifest and installs it to `~/.local/bin/caution` without
+sudo. It does not edit shell profiles. Run `caution --version` to check your
+installation. Native binaries may require host libraries.
+
+**Trust tradeoff:** piping a script into a shell trusts the site to supply both
+the code and the correct signing key. The signature protects against a changed
+release asset, not a compromised installer or an old copy of the script. For
+independent verification, use the reviewed source or StageX options below.
+See [native release preparation](docs/native-releases.md) for rollout details.
+
+### Build and install now
+
+```sh
+git clone https://git.caution.co/public/cli.git caution-cli && make -C caution-cli install
+```
+
 Build from reviewed source using your host toolchain, or use the pinned StageX
 build on Linux/x86_64. If a signed binary bundle is available for the version
 you need, [verify it before use](#release-verification-and-reproduction).

@@ -92,15 +92,25 @@ cp "$ASSETS/$2" "$2"
         return binary, manifest, signature
 
     def install(self, system='Linux', arch='x86_64', script=None, success=False):
-        previous = self.dest.read_bytes()
+        previous = self.dest.read_bytes() if self.dest.exists() else None
         result = subprocess.run(['/bin/sh'], input=script or self.script, text=True, capture_output=True,
-                                env=dict(self.env, HOME=str(self.home), OS=system, ARCH=arch),
+                                env=dict(self.env, HOME=str(self.home), OS=system, ARCH=arch,
+                                         GNUPGHOME=str(self.home / '.gnupg')),
                                 cwd=self.home, timeout=15)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         if not success:
-            self.assertEqual(self.dest.read_bytes(), previous)
+            self.assertEqual(self.dest.read_bytes() if self.dest.exists() else None, previous)
         self.assertFalse(list(self.dest.parent.glob('.caution-install.*')))
         return result
+
+    def test_first_install_does_not_touch_user_keyring_or_profile(self):
+        binary, _, _ = self.bundle()
+        self.dest.unlink()
+        self.dest.parent.rmdir()
+        self.dest.parent.parent.rmdir()
+        self.install(success=True)
+        self.assertEqual(self.dest.read_bytes(), binary.read_bytes())
+        self.assertEqual(list(self.home.iterdir()), [self.home / '.local'])
 
     def test_all_platforms_replace_existing_binary_and_show_path(self):
         for system, os_name in [('Darwin', 'macos'), ('Linux', 'linux')]:
