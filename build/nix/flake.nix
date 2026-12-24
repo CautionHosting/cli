@@ -11,7 +11,8 @@
       in {
         default = pkgs.mkShell ({
           nativeBuildInputs = with pkgs; [ git pkg-config perl ] ++
-            (if linux then [ cargo rustc patchelf binutils ] else [ rustup ]);
+            # openssl-sys uses libclang and needs the Nix libc include paths.
+            (if linux then [ cargo rustc patchelf binutils rustPlatform.bindgenHook ] else [ rustup ]);
           buildInputs = with pkgs; lib.optionals linux [ crypto pcsclite systemdMinimal ];
           LIBCLANG_PATH = "${pkgs.lib.getLib pkgs.llvmPackages.libclang}/lib";
         } // pkgs.lib.optionalAttrs linux {
