@@ -16,8 +16,8 @@ targets run both builds, or you can use individual runners:
 | --- | --- | --- |
 | `build-linux-amd64` | Docker Buildx, pinned StageX musl | `caution-linux-x86_64` |
 | `build-linux-arm64` | Docker Buildx, pinned Nix on Linux ARM64 | `caution-linux-arm64` |
-| `build-macos-amd64` | Apple Silicon Mac, Nix + Apple SDK, Intel cross target | `caution-macos-x86_64` |
-| `build-macos-arm64` | Apple Silicon Mac, Nix + Apple SDK | `caution-macos-arm64` |
+| `build-macos-amd64` | Apple Silicon Mac, rustup + Apple SDK + pkg-config, Intel cross target | `caution-macos-x86_64` |
+| `build-macos-arm64` | Apple Silicon Mac, rustup + Apple SDK + pkg-config | `caution-macos-arm64` |
 
 ```sh
 make build-linux   # Buildx must support linux/amd64 and linux/arm64
@@ -32,11 +32,13 @@ make build-macos   # on an Apple Silicon Mac
   static OpenSSL, the standard glibc loader and no Nix RPATH. The binary still
   needs compatible glibc, libgcc, libudev and PC/SC libraries. Check it on a
   clean non-Nix ARM64 host, including TLS and PC/SC. Do not assume musl support.
-- **macOS:** run from a native ARM shell with Nix and Xcode Command Line Tools.
-  The [flake](../build/nix/flake.nix) pins helper tools. The script installs
-  a versioned Rust toolchain and target via rustup and uses `xcrun` for Apple's
-  SDK and clang. Record the Xcode and SDK versions separately. Both builds
-  reject Nix store load commands. Intel is a Rust target, not a Nix host.
+- **macOS:** use a native ARM shell with Xcode Command Line Tools, rustup,
+  Perl and pkg-config (available via `brew install pkgconf`). No Nix installation
+  is required. The [build script](../build/release/macos.sh) installs the pinned
+  Rust toolchain and requested target via rustup and uses `xcrun` for Apple's
+  SDK and Clang. Set `LIBCLANG_PATH` if libclang is installed separately.
+  Record the Xcode and SDK versions separately. Both builds reject Nix store
+  load commands. The Intel binary is cross-compiled on Apple Silicon.
 - **Legacy bundles:** `make release-cli` still requires a new empty destination
   path that does not yet exist. If `out/release/` contains quick builds, set
   `RELEASE_DIR=out/stagex-bundle` consistently for release, signing, verification

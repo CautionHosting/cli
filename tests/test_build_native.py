@@ -164,10 +164,8 @@ class ReleaseMatrixTests(unittest.TestCase):
                     export = args[args.index('--output') + 1].split('dest=')[1]
                     product = Path(export) / 'caution'
                 else:
-                    self.assertEqual(args[0], 'nix')
-                    self.assertIn('--no-update-lock-file', args)
                     self.assertEqual(kwargs['cwd'], self.source)
-                    self.assertEqual(args[-3:], ['build/nix/macos.sh', backend, REF])
+                    self.assertEqual(args, ['/bin/bash', 'build/release/macos.sh', backend, REF])
                     product = self.source / 'target' / backend / 'release/caution'
                 product.parent.mkdir(parents=True)
                 product.write_bytes(data)
@@ -243,5 +241,5 @@ class ReleaseMatrixTests(unittest.TestCase):
             for line in text.splitlines():
                 if line.startswith('FROM ') and '/' in line.replace('--platform=linux/amd64', ''):
                     self.assertRegex(line, r'@sha256:[0-9a-f]{64} ')
-        for script in ('linux.sh', 'macos.sh'):
-            subprocess.run(['bash', '-n', str(nix / script)], check=True)
+        for script in (nix / 'linux.sh', ROOT / 'build/release/macos.sh'):
+            subprocess.run(['bash', '-n', str(script)], check=True)

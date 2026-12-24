@@ -122,11 +122,9 @@ def compile_target(target, source, work, ref):
                      str(source)])
         return export / "caution"
     if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise ValueError("Both macOS builds require an Apple Silicon Mac with Nix and Xcode tools")
+        raise ValueError("Both macOS builds require an Apple Silicon Mac with rustup and Xcode Command Line Tools")
     _, triple = native_target(*TARGETS[target])
-    release.run(["nix", "--extra-experimental-features", "nix-command flakes", "develop",
-                 "--no-update-lock-file", "path:./build/nix", "--command", "bash",
-                 "build/nix/macos.sh", triple, ref], cwd=source)
+    release.run(["/bin/bash", "build/release/macos.sh", triple, ref], cwd=source)
     return source / "target" / triple / "release/caution"
 
 
