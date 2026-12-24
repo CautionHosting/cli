@@ -21,6 +21,7 @@ install_caution() (
         arm64|aarch64) arch=arm64 ;;
         *) fail 'Supported architectures: x86_64 and ARM64.' ;;
     esac
+    [ "$os-$arch" != linux-arm64 ] || fail 'Linux ARM64 is not available via quick install yet. Build from source instead.'
     name="caution-$os-$arch"
     command -v gpg >/dev/null || fail 'Install GnuPG (gpg) before using quick install.'
     command -v curl >/dev/null || fail 'Install curl before using quick install.'

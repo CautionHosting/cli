@@ -128,14 +128,15 @@ cp "$ASSETS/$2" "$2"
         self.assertFalse((self.home / '.gnupg').exists())
 
     def test_all_platforms_replace_existing_binary_and_show_path(self):
-        for system, os_name in [('Darwin', 'macos'), ('Linux', 'linux')]:
-            for arch, target in [('x86_64', 'x86_64'), ('arm64' if system == 'Darwin' else 'aarch64', 'arm64')]:
-                with self.subTest(system=system, arch=arch):
-                    binary, _, _ = self.bundle(f'caution-{os_name}-{target}')
-                    result = self.install(system, arch, success=True)
-                    self.assertEqual(self.dest.read_bytes(), binary.read_bytes())
-                    self.assertTrue(os.access(self.dest, os.X_OK))
-                    self.assertIn('PATH', result.stdout)
+        for system, os_name, arch in [('Linux', 'linux', 'x86_64'),
+                                      ('Darwin', 'macos', 'x86_64'),
+                                      ('Darwin', 'macos', 'arm64')]:
+            with self.subTest(system=system, arch=arch):
+                binary, _, _ = self.bundle(f'caution-{os_name}-{arch}')
+                result = self.install(system, arch, success=True)
+                self.assertEqual(self.dest.read_bytes(), binary.read_bytes())
+                self.assertTrue(os.access(self.dest, os.X_OK))
+                self.assertIn('PATH', result.stdout)
 
     def test_refuses_wrong_checksum_signature_key_commit_and_platform(self):
         binary, manifest, signature = self.bundle()
@@ -155,6 +156,9 @@ cp "$ASSETS/$2" "$2"
         self.install()
 
     def test_rejects_unknown_hosts_and_symlinks(self):
+        for arch in ('arm64', 'aarch64'):
+            result = self.install('Linux', arch)
+            self.assertIn('Linux ARM64 is not available', result.stderr)
         self.install('FreeBSD')
         self.install(arch='i386')
         self.bundle()

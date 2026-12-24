@@ -21,7 +21,7 @@ curl -qfsSL --proto '=https' https://caution.co/install.sh | sh
 ```
 
 The installer checks the signed manifest and installs `caution` to `~/.local/bin`
-on Linux or macOS (x86_64 or ARM64). It requires `curl`, `gpg`, and `sha256sum`
+on Linux x86_64 or macOS (x86_64 or ARM64). It requires `curl`, `gpg`, and `sha256sum`
 or `shasum`. Make sure `~/.local/bin` is on your `PATH`, then run `caution --version`.
 
 Piping the script into `sh` trusts the website to supply both the installer and
