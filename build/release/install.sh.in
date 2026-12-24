@@ -37,14 +37,16 @@ install_caution() (
             fail "Could not download $1. Check your connection and release availability for $os/$arch."
     }
     mkdir gnupg
-    # Use a short relative path even with long home directory names.
-    pgp() { gpg --no-options --homedir ./gnupg --batch --no-auto-key-retrieve "$@"; }
-    pgp --quiet --import 2>import.log <<'CAUTION_KEY' || fail 'Could not load the pinned release key. Check your GnuPG installation.'
+    # Import can contact gpg-agent even for a public key. Its absolute socket
+    # path can exceed the OS limit, so decode the pinned key directly instead.
+    pgp() { gpg --no-options --homedir ./gnupg --batch --no-autostart --no-auto-key-retrieve "$@"; }
+    pgp --dearmor --output ./gnupg/release.gpg 2>import.log <<'CAUTION_KEY' || fail 'Could not load the pinned release key. Check your GnuPG installation.'
 @PUBLIC_KEY@
 CAUTION_KEY
     fetch "$name.manifest"
     fetch "$name.manifest.asc"
-    pgp --status-fd 1 --verify "$name.manifest.asc" "$name.manifest" >status 2>verify.log </dev/null ||
+    pgp --no-default-keyring --keyring ./gnupg/release.gpg --status-fd 1 \
+        --verify "$name.manifest.asc" "$name.manifest" >status 2>verify.log </dev/null ||
         fail 'Invalid release signature. Nothing installed.'
     awk -v pin="$signer" '
         $1 == "[GNUPG:]" && $2 == "VALIDSIG" { count++; if ($NF == pin) good++ }

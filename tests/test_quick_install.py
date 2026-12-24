@@ -114,6 +114,19 @@ cp "$ASSETS/$2" "$2"
         self.assertEqual(self.dest.read_bytes(), binary.read_bytes())
         self.assertEqual(list(self.home.iterdir()), [self.home / '.local'])
 
+    def test_long_home_does_not_require_a_gpg_agent_socket(self):
+        # Exceed Unix socket path limits even when the test runs under /tmp.
+        self.home = self.home / ('long-home-' * 12)
+        self.home.mkdir()
+        self.dest = self.home / '.local/bin/caution'
+        binary, _, signature = self.bundle('caution-macos-arm64')
+        self.install('Darwin', 'arm64', success=True)
+        self.assertEqual(self.dest.read_bytes(), binary.read_bytes())
+        signature.write_bytes(b'invalid')
+        result = self.install('Darwin', 'arm64')
+        self.assertIn('Invalid release signature', result.stderr)
+        self.assertFalse((self.home / '.gnupg').exists())
+
     def test_all_platforms_replace_existing_binary_and_show_path(self):
         for system, os_name in [('Darwin', 'macos'), ('Linux', 'linux')]:
             for arch, target in [('x86_64', 'x86_64'), ('arm64' if system == 'Darwin' else 'aarch64', 'arm64')]:
