@@ -1,19 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Caution SEZC
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 
-"""Native release fixtures. Fake host tools never compile or execute artifacts."""
+"""Native release fixtures. Check the platform matrix without executing foreign code."""
 
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -22,7 +19,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 REF = "a" * 40
 with mock.patch.object(sys, "path", [str(ROOT / "utils"), *sys.path]):
-    spec = importlib.util.spec_from_file_location("fixture_build_native", ROOT / "utils/build_native.py")
+    spec = importlib.util.spec_from_file_location("fixture_build_native", ROOT / "build/release/build.py")
     native = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(native)
 
@@ -40,70 +37,6 @@ def macho(arm=False, platform=1, legacy=False, kind=2):
     header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C if arm else 0x01000007,
                          0, kind, 1, len(command), 0, 0)
     return header + command
-
-
-FAKE_TOOL = r'''
-import json, os, pathlib, sys
-name = pathlib.Path(sys.argv[0]).name
-args = sys.argv[1:]
-with open(os.environ["TOOL_LOG"], "a") as log:
-    log.write(json.dumps({"tool": name, "args": args, "cwd": os.getcwd(),
-                          "env": {key: os.environ.get(key) for key in
-                                  ("CAUTION_CLI_GIT_SHA", "SOURCE_DATE_EPOCH", "CARGO_TARGET_DIR",
-                                   "CARGO_BUILD_TARGET", "OPENSSL_NO_VENDOR", "PKG_CONFIG_PATH")}}) + "\n")
-marker = pathlib.Path(os.environ["FIXTURE_MARKER"])
-if name == "git":
-    args = args[2:]
-    if args[:2] == ["-c", "tar.umask=0022"]:
-        args = args[2:]
-    if args[0] == "status":
-        print(os.environ.get("FIXTURE_DIRTY", ""), end="")
-        if marker.exists() and os.environ.get("FIXTURE_DIRTY_AFTER"):
-            print(" M Cargo.lock")
-    elif args[0] == "rev-parse":
-        print(os.environ.get("FIXTURE_REF", "a" * 40) if not
-              (marker.exists() and os.environ.get("FIXTURE_HEAD_AFTER")) else "b" * 40)
-    elif args[0] == "archive":
-        assert args[-1] == os.environ.get("FIXTURE_REF", "a" * 40), args
-        sys.stdout.buffer.write(pathlib.Path(os.environ["FIXTURE_ARCHIVE"]).read_bytes())
-    else:
-        raise AssertionError(args)
-elif name == "pkg-config":
-    sys.exit(int(os.environ.get("FIXTURE_PKG_FAIL", "0")))
-elif name == "llvm-config":
-    print(os.environ["LIBCLANG_PATH"])
-elif name == "cargo":
-    if os.environ.get("FIXTURE_BUILD_FAIL"):
-        sys.exit(6)
-    source = pathlib.Path.cwd()
-    assert (source / "Cargo.lock").read_bytes() == b"locked fixture\n"
-    assert not (source / "working-tree-only").exists()
-    assert not (source / ".git").exists()
-    assert "--locked" in args and "--release" in args
-    target = args[args.index("--target") + 1]
-    output = pathlib.Path(args[args.index("--target-dir") + 1])
-    assert str(output) == os.environ["CARGO_TARGET_DIR"]
-    assert not output.exists(), "target must be fresh"
-    if not os.environ.get("FIXTURE_NO_PRODUCT"):
-        product = output / target / "release" / "caution"
-        product.parent.mkdir(parents=True)
-        if os.environ.get("FIXTURE_SYMLINK_PRODUCT"):
-            product.symlink_to(os.environ["FIXTURE_EXECUTABLE"])
-        else:
-            product.write_bytes(pathlib.Path(os.environ["FIXTURE_EXECUTABLE"]).read_bytes())
-            product.chmod(0o644 if os.environ.get("FIXTURE_NO_EXEC") else 0o755)
-    marker.write_text("built")
-elif name not in ("cc", "clang", "xcrun", "xcode-select"):
-    raise AssertionError(name)
-'''
-
-RUNNER = '''
-import os, platform, runpy, sys
-platform.system = lambda: os.environ["FIXTURE_SYSTEM"]
-platform.machine = lambda: os.environ["FIXTURE_MACHINE"]
-sys.path.insert(0, os.path.dirname(sys.argv[1]))
-runpy.run_path(sys.argv[1], run_name="__main__")
-'''
 
 
 class NativeTargetTests(unittest.TestCase):
@@ -198,269 +131,117 @@ class ExecutableInspectionTests(unittest.TestCase):
             native.validate_executable(link, "Linux", "x86_64")
 
 
-class NativeBuildTests(unittest.TestCase):
+class ReleaseMatrixTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="cli-native-fixture-")
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.repo = self.root / "checkout with spaces"
-        (self.repo / "utils").mkdir(parents=True)
-        for name in ("build_native.py", "build_host.py", "release.py"):
-            shutil.copyfile(ROOT / "utils" / name, self.repo / "utils" / name)
-        (self.repo / "working-tree-only").write_text("not reviewed source")
-        self.tools = self.root / "fake tools"
-        self.tools.mkdir()
-        for name in ("git", "cargo", "cc", "pkg-config", "llvm-config", "xcrun"):
-            path = self.tools / name
-            path.write_text(f"#!{sys.executable}\n" + FAKE_TOOL)
-            path.chmod(0o755)
-        self.libclang = self.root / "LLVM with spaces"
-        self.libclang.mkdir()
-        for name in ("libclang.so", "libclang.dylib"):
-            (self.libclang / name).write_bytes(b"fixture, never loaded")
-        self.archive = self.root / "reviewed.tar"
-        archive_bytes = io.BytesIO()
-        with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
-            for name, data in {"Cargo.lock": b"locked fixture\n",
-                               "Cargo.toml": b'[package]\nname = "cli"\nversion = "0.2.7"\n'}.items():
-                member = tarfile.TarInfo("caution-cli/" + name)
-                member.size = len(data)
-                archive.addfile(member, io.BytesIO(data))
-        self.archive.write_bytes(archive_bytes.getvalue())
-        self.executable = self.root / "compiled product"
-        self.executable.write_bytes(elf())
-        self.executable.chmod(0o755)
-        self.log = self.root / "tools.jsonl"
-        self.env = dict(os.environ, PATH=str(self.tools), HOME=str(self.root / "fake home"),
-                        TOOL_LOG=str(self.log), FIXTURE_ARCHIVE=str(self.archive),
-                        FIXTURE_EXECUTABLE=str(self.executable), LIBCLANG_PATH=str(self.libclang),
-                        FIXTURE_MARKER=str(self.root / "built"), CARGO="cargo", FEATURES="",
-                        FIXTURE_SYSTEM="Linux", FIXTURE_MACHINE="x86_64", PYTHONDONTWRITEBYTECODE="1")
-        for key in ("CAUTION_CLI_GIT_SHA", "SOURCE_DATE_EPOCH", "CC", "CARGO_TARGET_DIR",
-                    "OUT_DIR", "OPENSSL_NO_VENDOR", "CARGO_BUILD_TARGET"):
-            self.env.pop(key, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root / 'archived checkout'
+        self.source.mkdir()
+        for obj, attr, value in [
+            (native, 'ROOT', self.root),
+            (native.platform, 'system', 'Darwin'), (native.platform, 'machine', 'arm64'),
+            (native.release, 'check_release', REF), (native.release, 'archive_source', b'archive'),
+            (native.release, 'extract_source', self.source),
+        ]:
+            patch = mock.patch.object(obj, attr, value if attr == 'ROOT' else mock.Mock(return_value=value))
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def command(self, success=True, **overrides):
-        result = subprocess.run([sys.executable, "-B", "-c", RUNNER,
-                                 str(self.repo / "utils/build_native.py")], cwd=self.root,
-                                env=dict(self.env, **overrides), capture_output=True,
-                                text=True, check=False, timeout=10)
-        if success:
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        else:
-            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Native build failed:", result.stderr)
-        return result
-
-    def calls(self, tool):
-        if not self.log.exists():
-            return []
-        return [call for call in map(json.loads, self.log.read_text().splitlines()) if call["tool"] == tool]
-
-    def binary(self, filename="caution-linux-x86_64"):
-        return self.repo / "out" / "native" / filename
-
-    def assert_no_artifacts(self):
-        self.assertEqual(list((self.repo / "out").rglob("*.manifest")), [])
-        self.assertFalse(self.binary().exists())
-
-    def test_all_four_native_artifacts_and_exact_ascii_manifests(self):
-        for system, machine, filename, triple, data in (
-                ("Linux", "x86_64", "caution-linux-x86_64", "x86_64-unknown-linux-gnu", elf()),
-                ("Linux", "aarch64", "caution-linux-arm64", "aarch64-unknown-linux-gnu", elf(True)),
-                ("Darwin", "x86_64", "caution-macos-x86_64", "x86_64-apple-darwin", macho()),
-                ("Darwin", "arm64", "caution-macos-arm64", "aarch64-apple-darwin", macho(True))):
-            with self.subTest(system=system, machine=machine):
-                self.executable.write_bytes(data)
-                self.command(FIXTURE_SYSTEM=system, FIXTURE_MACHINE=machine)
-                binary = self.binary(filename)
-                self.assertEqual(binary.read_bytes(), data)
-                self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
-                expected = f"{hashlib.sha256(data).hexdigest()}  {filename}  {REF}\n".encode("ascii")
-                self.assertEqual(binary.with_name(filename + ".manifest").read_bytes(), expected)
-                call = self.calls("cargo")[-1]
-                self.assertEqual(call["args"][call["args"].index("--target") + 1], triple)
-                self.assertEqual(call["env"]["CAUTION_CLI_GIT_SHA"], REF)
-                self.assertEqual(call["env"]["SOURCE_DATE_EPOCH"], "1")
-                self.assertNotEqual(Path(call["cwd"]), self.repo)
-                self.assertFalse(Path(call["env"]["CARGO_TARGET_DIR"]).exists())
-        self.assertFalse((self.repo / "out/caution-linux-x86_64").exists())
-
-    def test_plain_script_entrypoint_detects_real_native_host(self):
-        system, machine = native.platform.system(), native.platform.machine()
-        filename, _ = native.native_target(system, machine)
-        arm = filename.endswith("-arm64")
-        self.executable.write_bytes(elf(arm) if system == "Linux" else macho(arm))
-        result = subprocess.run([sys.executable, "-B", str(self.repo / "utils/build_native.py")],
-                                cwd=self.root, env=self.env, capture_output=True, text=True,
-                                check=False, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue(self.binary(filename).is_file())
-
-    def test_full_sha256_git_commit_is_preserved_in_manifest(self):
-        ref = "c" * 64
-        self.command(FIXTURE_REF=ref)
-        self.assertTrue(self.binary().with_name(self.binary().name + ".manifest").read_bytes()
-                        .endswith(f"  {ref}\n".encode("ascii")))
-
-    def test_invalid_source_archive_publishes_nothing(self):
-        self.archive.write_bytes(b"not a tar archive")
-        self.command(False)
-        self.assertFalse(self.calls("cargo"))
-        self.assert_no_artifacts()
-
-    def test_unsafe_source_archive_publishes_nothing(self):
-        with tarfile.open(self.archive, mode="w") as archive:
-            member = tarfile.TarInfo("caution-cli/../../escape")
-            member.size = 1
-            archive.addfile(member, io.BytesIO(b"x"))
-        result = self.command(False)
-        self.assertIn("Unsupported or unsafe source archive member", result.stderr)
-        self.assertFalse(self.calls("cargo"))
-        self.assertFalse((self.root / "escape").exists())
-        self.assert_no_artifacts()
-
-    def test_stale_and_cross_target_settings_cannot_supply_build_product(self):
-        stale = self.repo / "old target/release/caution"
-        stale.parent.mkdir(parents=True)
-        stale.write_bytes(b"stale cross-compiled binary")
-        custom_out = self.root / "must not publish here"
-        self.command(CARGO_TARGET_DIR=str(stale.parents[1]), CARGO_BUILD_TARGET="aarch64-apple-darwin",
-                     OUT_DIR=str(custom_out), FEATURES="fixture-feature", PKG_CONFIG_PATH="/custom path")
-        call = self.calls("cargo")[0]
-        self.assertNotEqual(call["env"]["CARGO_TARGET_DIR"], str(stale.parents[1]))
-        self.assertEqual(call["args"][-2:], ["--features", "fixture-feature"])
-        self.assertEqual(call["env"]["PKG_CONFIG_PATH"], "/custom path")
-        self.assertFalse(custom_out.exists())
-        self.assertEqual(stale.read_bytes(), b"stale cross-compiled binary")
-
-    def test_dirty_checkout_identity_epoch_and_bad_head_fail_before_dependencies(self):
-        for overrides, expected in (({"FIXTURE_DIRTY": " M Cargo.toml"}, "clean reviewed checkout"),
-                                    ({"CAUTION_CLI_GIT_SHA": "b" * 40}, "identity must match HEAD"),
-                                    ({"SOURCE_DATE_EPOCH": "2"}, "SOURCE_DATE_EPOCH must be 1"),
-                                    ({"FIXTURE_REF": "abc"}, "HEAD must be a full commit hash")):
-            with self.subTest(overrides=overrides):
-                self.assertIn(expected, self.command(False, **overrides).stderr)
-                self.assertFalse(self.calls("cargo"))
-                self.assertFalse(self.calls("pkg-config"))
-                self.assert_no_artifacts()
-
-    def test_unsupported_native_host_and_empty_cargo_fail_before_build(self):
-        for overrides in ({"FIXTURE_SYSTEM": "Windows"}, {"FIXTURE_MACHINE": "i686"}, {"CARGO": " "}):
-            with self.subTest(overrides=overrides):
-                self.command(False, **overrides)
-                self.assertFalse(self.calls("cargo"))
-                self.assert_no_artifacts()
-
-    def test_preflight_failure_has_native_dependency_guidance(self):
-        result = self.command(False, FIXTURE_PKG_FAIL="1")
-        self.assertIn("libudev libpcsclite", result.stderr)
-        self.assertIn("libpcsclite-dev", result.stderr)
-        self.assertFalse(self.calls("cargo"))
-        self.assert_no_artifacts()
-
-    def test_failed_missing_non_executable_and_symlink_build_outputs_publish_nothing(self):
-        for override in ("FIXTURE_BUILD_FAIL", "FIXTURE_NO_PRODUCT", "FIXTURE_NO_EXEC", "FIXTURE_SYMLINK_PRODUCT"):
-            with self.subTest(override=override):
-                self.command(False, **{override: "1"})
-                self.assert_no_artifacts()
-
-    def test_wrong_architecture_and_os_build_outputs_publish_nothing(self):
-        for data in (elf(True), macho(), elf(abi=9), b"not an executable"):
-            with self.subTest(data=data):
-                self.executable.write_bytes(data)
-                self.command(False)
-                self.assert_no_artifacts()
-
-    def test_checkout_or_head_change_during_build_publishes_nothing(self):
-        for override in ("FIXTURE_DIRTY_AFTER", "FIXTURE_HEAD_AFTER"):
-            with self.subTest(override=override):
-                Path(self.env["FIXTURE_MARKER"]).unlink(missing_ok=True)
-                self.command(False, **{override: "1"})
-                self.assert_no_artifacts()
-
-    def test_existing_artifact_or_manifest_is_never_overwritten(self):
-        for manifest in (False, True):
-            for kind in ("file", "directory", "symlink"):
-                with self.subTest(manifest=manifest, kind=kind):
-                    path = self.binary()
-                    if manifest:
-                        path = path.with_name(path.name + ".manifest")
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    if kind == "file":
-                        path.write_bytes(b"existing artifact")
-                    elif kind == "directory":
-                        path.mkdir()
-                    else:
-                        path.symlink_to(self.root / "missing")
-                    self.assertIn("Refusing to overwrite", self.command(False).stderr)
-                    self.assertFalse(self.calls("cargo"))
-                    if kind == "file":
-                        self.assertEqual(path.read_bytes(), b"existing artifact")
-                    if kind == "directory":
-                        path.rmdir()
-                    else:
-                        path.unlink()
-
-    def test_output_directory_symlinks_and_files_are_rejected(self):
-        for parent in (self.repo / "out", self.repo / "out/native"):
-            for kind in ("file", "symlink"):
-                with self.subTest(parent=parent, kind=kind):
-                    parent.parent.mkdir(parents=True, exist_ok=True)
-                    if kind == "file":
-                        parent.write_bytes(b"not a directory")
-                    else:
-                        parent.symlink_to(self.root / "absent")
-                    self.assertIn("real directory", self.command(False).stderr)
-                    self.assertFalse(self.calls("cargo"))
-                    parent.unlink()
-
-    def test_second_build_refuses_existing_success_without_rebuilding(self):
-        self.command()
-        original = self.binary().read_bytes()
-        self.command(False)
-        self.assertEqual(len(self.calls("cargo")), 1)
-        self.assertEqual(self.binary().read_bytes(), original)
-
-
-class PublicationRaceTests(unittest.TestCase):
-    def test_manifest_publication_failure_rolls_back_only_our_binary(self):
-        with tempfile.TemporaryDirectory(prefix="cli-native-publish-") as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            source.mkdir()
-            real_link = os.link
-
+    def test_linux_exports_and_macos_cross_builds(self):
+        for target, name, data, backend in [
+            ('linux-amd64', 'linux-x86_64', elf(), 'stagex'),
+            ('linux-arm64', 'linux-arm64', elf(True), 'nix'),
+            ('macos-amd64', 'macos-x86_64', macho(), 'x86_64-apple-darwin'),
+            ('macos-arm64', 'macos-arm64', macho(True), 'aarch64-apple-darwin'),
+        ]:
             def run(args, **kwargs):
-                target = args[args.index("--target") + 1]
-                directory = Path(args[args.index("--target-dir") + 1])
-                product = directory / target / "release/caution"
+                if target.startswith('linux'):
+                    self.assertEqual(args[1:5], ['buildx', 'build', '--platform', target.replace('-', '/')])
+                    self.assertEqual(args[-1], str(self.source))
+                    self.assertEqual(Path(args[args.index('-f') + 1]), self.source / f'build/{backend}/Containerfile')
+                    self.assertIn(f'CAUTION_CLI_GIT_SHA={REF}', args)
+                    export = args[args.index('--output') + 1].split('dest=')[1]
+                    product = Path(export) / 'caution'
+                else:
+                    self.assertEqual(args[0], 'nix')
+                    self.assertIn('--no-update-lock-file', args)
+                    self.assertEqual(kwargs['cwd'], self.source)
+                    self.assertEqual(args[-3:], ['build/nix/macos.sh', backend, REF])
+                    product = self.source / 'target' / backend / 'release/caution'
                 product.parent.mkdir(parents=True)
-                product.write_bytes(elf())
+                product.write_bytes(data)
                 product.chmod(0o755)
 
-            def link(old, new):
-                if str(new).endswith(".manifest"):
-                    Path(new).write_bytes(b"concurrent writer")
-                real_link(old, new)
+            with self.subTest(target=target), mock.patch.object(native.release, 'run', side_effect=run):
+                binary = native.build_target(target)
+                self.assertEqual(binary, self.root / 'out/release' / REF / f'caution-{name}')
+                self.assertEqual(binary.read_bytes(), data)
+                expected = f'{hashlib.sha256(data).hexdigest()}  {binary.name}  {REF}\n'.encode()
+                self.assertEqual(binary.with_suffix('.manifest').read_bytes(), expected)
+                with self.assertRaisesRegex(ValueError, 'overwrite'):
+                    native.build_target(target)
 
-            with mock.patch.object(native, "ROOT", root), \
-                    mock.patch.object(native.platform, "system", return_value="Linux"), \
-                    mock.patch.object(native.platform, "machine", return_value="x86_64"), \
-                    mock.patch.object(native.release, "check_release", return_value=REF), \
-                    mock.patch.object(native.release, "archive_source", return_value=b"archive"), \
-                    mock.patch.object(native.release, "extract_source", return_value=source), \
-                    mock.patch.object(native.build_host, "native_environment", return_value={}), \
-                    mock.patch.object(native.release, "tool", return_value=["cargo"]), \
-                    mock.patch.object(native.subprocess, "run", side_effect=run), \
-                    mock.patch.object(native.os, "link", side_effect=link):
-                with self.assertRaises(FileExistsError):
-                    native.build_native()
-            self.assertFalse((root / "out/native/caution-linux-x86_64").exists())
-            self.assertEqual((root / "out/native/caution-linux-x86_64.manifest").read_bytes(),
-                             b"concurrent writer")
-            self.assertEqual(list((root / "out/native").glob(".caution-native-*")), [])
+    def test_mac_targets_require_apple_silicon_host(self):
+        for system, machine in [('Linux', 'aarch64'), ('Darwin', 'x86_64')]:
+            native.platform.system.return_value = system
+            native.platform.machine.return_value = machine
+            with self.assertRaisesRegex(ValueError, 'Apple Silicon'):
+                native.build_target('macos-amd64')
 
+    def test_rejects_wrong_architecture_and_changing_commit(self):
+        artifact = self.source / 'binary'
+        artifact.write_bytes(elf())
+        artifact.chmod(0o755)
+        with mock.patch.object(native, 'compile_target', return_value=artifact):
+            with self.assertRaisesRegex(ValueError, 'architecture'):
+                native.build_target('linux-arm64')
+            native.release.check_release.side_effect = [REF, 'b' * 40]
+            with self.assertRaisesRegex(ValueError, 'HEAD changed'):
+                native.build_target('linux-amd64')
+        self.assertFalse((self.root / 'out').exists())
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_rejects_redirected_output_and_partial_publication(self):
+        (self.root / 'out').symlink_to(self.source)
+        with self.assertRaisesRegex(ValueError, 'real directory'):
+            native.build_target('linux-amd64')
+        (self.root / 'out').unlink()
+        artifact = self.source / 'binary'
+        artifact.write_bytes(elf())
+        artifact.chmod(0o755)
+        real_link = os.link
+
+        def link(old, new):
+            if new.suffix == '.manifest':
+                new.write_bytes(b'other writer')
+            real_link(old, new)
+
+        with mock.patch.object(native, 'compile_target', return_value=artifact), \
+                mock.patch.object(native.os, 'link', side_effect=link):
+            with self.assertRaises(FileExistsError):
+                native.build_target('linux-amd64')
+        binary = self.root / 'out/release' / REF / 'caution-linux-x86_64'
+        self.assertFalse(binary.exists())
+        self.assertEqual(binary.with_suffix('.manifest').read_bytes(), b'other writer')
+
+    def test_make_groups_route_all_targets_without_signing(self):
+        result = subprocess.run(['make', '-n', 'build-linux', 'build-macos'], cwd=ROOT,
+                                check=True, capture_output=True, text=True)
+        commands = [line for line in result.stdout.splitlines() if line.startswith('python3')]
+        self.assertEqual(sorted(commands), sorted(f'python3 -B build/release/build.py {t}' for t in native.TARGETS))
+
+    def test_pinned_build_inputs_and_offline_compile(self):
+        nix = ROOT / 'build/nix'
+        locked = json.loads((nix / 'flake.lock').read_text())['nodes']['nixpkgs']['locked']
+        self.assertIn(locked['url'], (nix / 'flake.nix').read_text())
+        self.assertTrue(locked['narHash'].startswith('sha256-'))
+        for recipe in ('stagex', 'nix'):
+            text = (ROOT / 'build' / recipe / 'Containerfile').read_text()
+            self.assertIn('RUN --', text)
+            self.assertIn('--network=none', text)
+            self.assertIn('FROM scratch AS export', text)
+            for line in text.splitlines():
+                if line.startswith('FROM ') and '/' in line.replace('--platform=linux/amd64', ''):
+                    self.assertRegex(line, r'@sha256:[0-9a-f]{64} ')
+        for script in ('linux.sh', 'macos.sh'):
+            subprocess.run(['bash', '-n', str(nix / script)], check=True)

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "utils"))
 import release
 
 
@@ -39,7 +40,7 @@ def render(directory, ref, signer):
                       capture_output=True, text=True).stdout.strip()
     if not key.startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----") or "CAUTION_KEY" in key:
         raise ValueError("No exportable public key for the pinned fingerprint")
-    template = (release.ROOT / "utils/quick-install.sh.in").read_text()
+    template = (release.ROOT / "build/release/install.sh.in").read_text()
     script = template.replace("@COMMIT@", ref).replace("@SIGNER@", signer).replace("@PUBLIC_KEY@", key)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "install.sh").open("x") as output:
@@ -58,7 +59,7 @@ def main():
     if args.action == "sign":
         sign(Path(os.environ.get("NATIVE_BINARY", "")).absolute(), ref, signer)
     else:
-        render(Path("out/native"), ref, signer)
+        render(Path("out/release") / ref, ref, signer)
 
 
 if __name__ == "__main__":

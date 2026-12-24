@@ -19,15 +19,13 @@ class QuickInstall(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.repo = Path(tmp.name).resolve()
-        cls.assets = cls.repo / 'out/native'
-        cls.assets.mkdir(parents=True)
         keys = cls.repo / 'keyring'
         keys.mkdir(mode=0o700)
         tools = cls.repo / 'tools'
         tools.mkdir()
         cls.env = dict(os.environ, GNUPGHOME=str(keys), GPG='gpg',
                        HOME=str(cls.repo), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
-                       PATH=f'{tools}:{os.environ["PATH"]}', ASSETS=str(cls.assets))
+                       PATH=f'{tools}:{os.environ["PATH"]}')
         for key in list(cls.env):
             if key.startswith('GIT_') and key not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'):
                 del cls.env[key]
@@ -35,8 +33,9 @@ class QuickInstall(unittest.TestCase):
             cls.env.pop(key, None)
         cls.addClassCleanup(subprocess.run, ['gpgconf', '--kill', 'gpg-agent'], env=cls.env)
         (cls.repo / 'utils').mkdir()
-        for name in ('release.py', 'native_release.py', 'quick-install.sh.in'):
-            shutil.copyfile(ROOT / 'utils' / name, cls.repo / 'utils' / name)
+        (cls.repo / 'build/release').mkdir(parents=True)
+        for name in ('utils/release.py', 'build/release/sign.py', 'build/release/install.sh.in'):
+            shutil.copyfile(ROOT / name, cls.repo / name)
         shutil.copyfile(ROOT / 'Makefile', cls.repo / 'Makefile')
         (cls.repo / '.gitignore').write_text('/keyring/\n/tools/\n/out/\n')
         cls.cmd('git', 'init', '-q')
@@ -45,6 +44,9 @@ class QuickInstall(unittest.TestCase):
                 'commit', '-qm', 'fixture')
         cls.ref = cls.cmd('git', 'rev-parse', 'HEAD').stdout.strip()
         cls.env['REF'] = cls.ref
+        cls.assets = cls.repo / 'out/release' / cls.ref
+        cls.assets.mkdir(parents=True)
+        cls.env['ASSETS'] = str(cls.assets)
         cls.cmd('gpg', '--batch', '--passphrase', '', '--quick-generate-key',
                 'Test <test@example.invalid>', 'ed25519', 'cert', '1d')
         listing = cls.cmd('gpg', '--with-colons', '--list-keys').stdout

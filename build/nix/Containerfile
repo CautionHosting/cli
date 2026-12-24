@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Caution SEZC
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+# Buildx selects the linux/arm64 image from the pinned Nix 2.36.1 index.
+FROM nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 AS builder
+ENV NIX_CONFIG="experimental-features = nix-command flakes" \
+    SOURCE_DATE_EPOCH=1 CARGO_INCREMENTAL=0 CARGO_HOME=/cargo
+WORKDIR /build
+COPY build/nix/ ./build/nix/
+RUN nix develop --no-update-lock-file path:/build/build/nix --command bash -ec 'test "$(uname -m)" = aarch64; rustc --version'
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY .cargo .cargo
+COPY crates crates
+COPY src src
+COPY tests tests
+RUN nix develop --no-update-lock-file path:/build/build/nix --command cargo fetch --locked --target aarch64-unknown-linux-gnu
+ARG CAUTION_CLI_GIT_SHA
+RUN --network=none nix develop --offline --no-update-lock-file path:/build/build/nix --command bash build/nix/linux.sh "$CAUTION_CLI_GIT_SHA"
+FROM scratch AS export
+COPY --from=builder /caution /caution

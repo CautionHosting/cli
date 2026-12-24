@@ -156,13 +156,20 @@ def extract_source(archive, destination):
     return destination / "caution-cli"
 
 
+def stagex_recipe(source):
+    # The signed bundle always calls the asset Containerfile, including for
+    # historical source commits that kept the recipe at the repository root.
+    nested = source / "build/stagex/Containerfile"
+    return nested if nested.is_file() else source / "Containerfile"
+
+
 def build(source, destination, ref):
     export = destination / "export"
     # Build the archived commit, not the current working tree or release-provided shell input.
     run([*tool("DOCKER", "docker"), "buildx", "build", "--platform", "linux/amd64",
          "--no-cache", "--provenance=false", "--progress=plain", "--target", "export",
          "--build-arg", f"CAUTION_CLI_GIT_SHA={ref}",
-         "--output", f"type=local,dest={export}", "-f", str(source / "Containerfile"), str(source)])
+         "--output", f"type=local,dest={export}", "-f", str(stagex_recipe(source)), str(source)])
     shutil.copyfile(export / "caution", destination / BINARY)
     (destination / BINARY).chmod(0o755)
 
@@ -187,8 +194,8 @@ def prepare(directory, ref):
             raise ValueError("Release identity fields must each fit on one line")
         (directory / "release.env").write_text("".join(f"{key}={metadata[key]}\n" for key in FIELDS))
         read_metadata(directory / "release.env")
-        for name in ("Cargo.lock", "Containerfile"):
-            shutil.copyfile(source / name, directory / name)
+        shutil.copyfile(source / "Cargo.lock", directory / "Cargo.lock")
+        shutil.copyfile(stagex_recipe(source), directory / "Containerfile")
         build(source, directory, ref)
     (directory / "manifest.txt").write_text(manifest(directory))
 

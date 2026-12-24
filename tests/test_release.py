@@ -181,6 +181,15 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((self.bundle / BINARY).stat().st_mode & 0o777, 0o755)
         self.assertEqual(len(self.calls("docker")), 2)
 
+    def test_relocated_recipe_preserves_the_historical_bundle_asset(self):
+        recipe = b"FROM scratch AS export\n"
+        self.write_archive({"build/stagex/Containerfile": recipe})
+        self.release_and_sign()
+        self.command("reproduce")
+        self.assertEqual((self.bundle / "Containerfile").read_bytes(), recipe)
+        for args in self.calls("docker"):
+            self.assertTrue(args[args.index("-f") + 1].endswith("/build/stagex/Containerfile"))
+
     def test_dirty_checkout_wrong_identity_and_wrong_epoch_fail_before_build(self):
         for overrides in ({"FIXTURE_DIRTY": " M reviewed.txt"},
                           {"CAUTION_CLI_GIT_SHA": "b" * 40}, {"SOURCE_DATE_EPOCH": "2"}):

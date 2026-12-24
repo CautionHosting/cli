@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# Build from the repository root: docker build -f build/stagex/Containerfile .
 
 FROM --platform=linux/amd64 stagex/pallet-rust@sha256:abe9b95c93a5afa271f69fcd5eb18c8cd405fe5df6491a63c9418e3a170573dc AS pallet-rust
 FROM --platform=linux/amd64 stagex/core-gcc@sha256:7bccb77b1b97b3b84ac6db30b6dd90107682817b67e55df10abda6bbbf0a0d80 AS gcc
@@ -7,16 +8,58 @@ FROM --platform=linux/amd64 stagex/core-libunwind@sha256:08cd9e229ef1b4f547c2543
 FROM --platform=linux/amd64 stagex/core-ca-certificates@sha256:8390dff73a4502614411e2b2ecb4e4e33b6cc10dc26cf2c6a46e5df71f4c4b03 AS ca-certificates
 FROM --platform=linux/amd64 stagex/core-openssl@sha256:04a0d15071ca64b6f4855bb7790a306caa33b6259b522c44898a41975a67562e AS openssl
 FROM --platform=linux/amd64 stagex/user-eudev@sha256:ee3ff9ab6054ece93e4981bcf6c5fb50aa9be48dc74f54237b1656c51aae1d8f AS eudev
-FROM --platform=linux/amd64 stagex/user-pcsc-lite@sha256:58e5846a6c0aa394d55f00a8bf743aab41e024449c31d199af868f012accc326 AS pcsc-lite
 FROM --platform=linux/amd64 stagex/user-nettle@sha256:110504b49f494b06121d1816eaa18aae2b772761e6748229d5bff1260a0f9860 AS nettle
 FROM --platform=linux/amd64 stagex/core-gmp@sha256:f90653ed07062074363542a77e26a2d16a142f9be5ebf6900b53f4ab8a82d39d AS gmp
 FROM --platform=linux/amd64 stagex/core-user-runtime@sha256:1694accf42714684f8ebefed165dd202efb474d53cafbd47b63f93b47c999cad AS user-runtime
+
+# Build only the static client package until StageX provides it separately.
+# Reader discovery/hotplug remains the responsibility of the host's pcscd.
+FROM --platform=linux/amd64 stagex/pallet-clang-meson-busybox@sha256:4ccdb2c068b97ed635a6a209cb8bdf37e395f80a0c5cfe1c879de82013f6d3a6 AS pallet-clang-meson-busybox
+FROM --platform=linux/amd64 stagex/core-flex@sha256:cb59795fb1909fe9ec376451ef2b06149f4c504b1bda91a163f0b7704874fb44 AS core-flex
+FROM --platform=linux/amd64 stagex/core-m4@sha256:8e0f459a44a59b038fe2e08aaf2f1d4aa466757e104ef5e6387d5bfbb20cf9d1 AS core-m4
+FROM pallet-clang-meson-busybox AS build-pcsc-lite-static
+ENV SOURCE_DATE_EPOCH=1
+COPY --from=core-flex . /
+COPY --from=core-m4 . /
+ADD --checksum=sha256:388142b5908763afacbe8fff25f50f025c30a45697e1314e0a113f2e7e6eee4d https://pcsclite.apdu.fr/files/pcsc-lite-2.5.5.tar.xz .
+RUN --network=none <<-'EOF'
+    set -eu
+    tar -xf pcsc-lite-2.5.5.tar.xz
+    cd pcsc-lite-2.5.5
+    meson setup \
+        --prefix=/usr \
+        --libdir=lib \
+        --buildtype=release \
+        -Ddefault_library=static \
+        -Dlibudev=false \
+        -Dlibusb=false \
+        -Dlibsystemd=false \
+        -Dpolkit=false \
+        -Dusb=false \
+        -Dserial=false \
+        -Dembedded=true \
+        . output
+    meson compile -C output
+    DESTDIR=/rootfs meson install --no-rebuild -C output
+EOF
+COPY build/stagex/pcsc-static-smoke.c /pcsc-static-smoke.c
+RUN --network=none <<-'EOF'
+    set -eu
+    clang -std=c11 -Wall -Wextra -Werror -static -pthread \
+        -I/rootfs/usr/include/PCSC /pcsc-static-smoke.c \
+        /rootfs/usr/lib/libpcsclite.a -o /pcsc-static-smoke
+    /pcsc-static-smoke
+EOF
+FROM scratch AS pcsc-lite-static
+COPY --from=build-pcsc-lite-static /rootfs/usr/lib/libpcsclite.a /usr/lib/libpcsclite.a
+COPY --from=build-pcsc-lite-static /rootfs/usr/lib/pkgconfig/libpcsclite.pc /usr/lib/pkgconfig/libpcsclite.pc
+COPY --from=build-pcsc-lite-static /rootfs/usr/include/PCSC/ /usr/include/PCSC/
 
 FROM pallet-rust AS builder
 
 COPY --from=openssl . /
 COPY --from=eudev . /
-COPY --from=pcsc-lite . /
+COPY --from=pcsc-lite-static . /
 COPY --from=nettle . /
 COPY --from=gmp . /
 
@@ -50,8 +93,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 ARG CAUTION_CLI_GIT_SHA
 ENV CAUTION_CLI_GIT_SHA=${CAUTION_CLI_GIT_SHA}
 
+# Do not mount a persistent target cache: Cargo does not fingerprint the native
+# PC/SC archive, so cached pcsc-sys objects can retain the old dlopen shim.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cli-target,target=/build/target \
     --network=none \
     test -n "$CAUTION_CLI_GIT_SHA" && \
     cargo build --release --frozen \

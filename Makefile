@@ -35,7 +35,7 @@ build-stagex:
 		$(if $(NOCACHE),--no-cache) \
 		--build-arg CAUTION_CLI_GIT_SHA="$(CAUTION_CLI_GIT_SHA)" \
 		--output "type=local,dest=$(OUT_DIR)/stagex" \
-		-f Containerfile .
+		-f build/stagex/Containerfile .
 	install -m 0755 "$(OUT_DIR)/stagex/caution" "$(OUT_DIR)/$(BINARY)"
 
 # Exercise the local crates explicitly, including their unit/integration tests.
@@ -87,16 +87,20 @@ clean:
 	$(CARGO) clean
 	rm -rf $(OUT_DIR)
 
-# Native quick-install assets are separate from the reproducible StageX bundle.
-.PHONY: build-native sign-native quick-installer test-native
-build-native:
-	python3 -B utils/build_native.py
+# Quick-install release artifacts. These targets never sign or publish.
+PLATFORMS := linux-amd64 linux-arm64 macos-amd64 macos-arm64
+.PHONY: $(addprefix build-,$(PLATFORMS)) build-linux build-macos sign-native quick-installer test-native
+build-linux: build-linux-amd64 build-linux-arm64
+build-macos: build-macos-amd64 build-macos-arm64
+
+$(addprefix build-,$(PLATFORMS)):
+	python3 -B build/release/build.py $(@:build-%=%)
 
 sign-native:
-	python3 -B utils/native_release.py sign
+	python3 -B build/release/sign.py sign
 
 quick-installer:
-	python3 -B utils/native_release.py installer
+	python3 -B build/release/sign.py installer
 
 test-native:
 	python3 -B -m unittest discover -s tests -p test_build_native.py

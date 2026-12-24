@@ -1,41 +1,58 @@
-# Native CLI releases
+# Quick-install release builds
 
-The quick installer is a convenience channel, not the independently reproducible
-[StageX release](../README.md#release-verification-and-reproduction). It never
-falls back to an unsigned binary or a source build. Nothing in these targets
-tags, uploads, publishes, or changes the website.
+These targets do not sign, tag, upload or install binaries. The quick installer
+uses its own per-platform signatures, separate from the full
+[StageX release bundle](../README.md#release-verification-and-reproduction).
+For development, keep using `make install-cli` with the host toolchain.
 
-## Build on each target
+## Build from the same clean commit on each runner
 
-Use a clean checkout of the **same reviewed commit** on each native runner.
-Install the [host prerequisites](../README.md#prerequisites), then run:
+Use Git, Python 3 and Make. Each target builds the archived `HEAD`, checks the
+ELF or Mach-O header, and writes a binary and `.manifest` to
+`out/release/<full-commit>/`. Existing files are never overwritten. Grouped
+targets run both builds, or you can use individual runners:
+
+| Make target | Builder | Binary |
+| --- | --- | --- |
+| `build-linux-amd64` | Docker Buildx, pinned StageX musl | `caution-linux-x86_64` |
+| `build-linux-arm64` | Docker Buildx, pinned Nix on Linux ARM64 | `caution-linux-arm64` |
+| `build-macos-amd64` | Apple Silicon Mac, Nix + Apple SDK, Intel cross target | `caution-macos-x86_64` |
+| `build-macos-arm64` | Apple Silicon Mac, Nix + Apple SDK | `caution-macos-arm64` |
 
 ```sh
-make build-native
+make build-linux   # Buildx must support linux/amd64 and linux/arm64
+make build-macos   # on an Apple Silicon Mac
 ```
 
-Each invocation builds one locked release from a Git archive in a fresh target
-directory. It checks the executable header and writes one binary and its
-`.manifest` to `out/native/`. No cross compiler is required.
+- **Linux:** check `docker buildx inspect --bootstrap` for the target platforms.
+  Prefer native nodes. Configured emulation is an alternative, not installed by
+  these targets. The [StageX recipe](../build/stagex/Containerfile) compiles a
+  checksum-pinned static PC/SC client and smoke-tests the no-daemon path.
+  [ARM64](../build/nix/Containerfile) uses the locked Nix shell inside Docker,
+  static OpenSSL, the standard glibc loader and no Nix RPATH. The binary still
+  needs compatible glibc, libgcc, libudev and PC/SC libraries. Check it on a
+  clean non-Nix ARM64 host, including TLS and PC/SC. Do not assume musl support.
+- **macOS:** run from a native ARM shell with Nix and Xcode Command Line Tools.
+  The [flake](../build/nix/flake.nix) pins helper tools. The script installs
+  a versioned Rust toolchain and target via rustup and uses `xcrun` for Apple's
+  SDK and clang. Record the Xcode and SDK versions separately. Both builds
+  reject Nix store load commands. Intel is a Rust target, not a Nix host.
+- **Legacy bundles:** `make release-cli` still requires a new empty destination
+  path that does not yet exist. If `out/release/` contains quick builds, set
+  `RELEASE_DIR=out/stagex-bundle` consistently for release, signing, verification
+  and reproduction. The signed asset remains `Containerfile`. Reproduction
+  reads the recipe from the archived commit, including its old root location.
 
-| Runner | Binary |
-| --- | --- |
-| Linux glibc, x86_64 | `caution-linux-x86_64` |
-| Linux glibc, AArch64 | `caution-linux-arm64` |
-| macOS, Intel | `caution-macos-x86_64` |
-| macOS, Apple Silicon (native shell) | `caution-macos-arm64` |
-
-Test the binary on each supported OS baseline before signing. Check `--version`
-against the commit, inspect runtime dependencies (especially glibc, OpenSSL,
-libudev and PC/SC on Linux), and exercise smartcard workflows on suitable
-hardware. Document minimum OS versions and runtime packages with the release.
-OpenPGP signatures do not provide Apple Developer ID signing or notarization.
-If applying platform signing, do it before computing the final manifest and
-reviewing the artifact. Do not publish untested targets.
+Before signing, run `--version` on each supported target, check runtime
+libraries and OS baselines, and exercise smartcard workflows on hardware.
+Document requirements with the release. OpenPGP does not replace Developer ID
+signing or notarization. If those steps change the executable, recompute the
+manifest over the final bytes before review and OpenPGP signing. Do not publish
+untested targets or claim independent reproducibility from a single build.
 
 ## Sign on a separate trusted host
 
-Collect reviewed binaries and manifests under `out/native/` in a clean checkout
+Collect reviewed binaries and manifests under `out/release/<full-commit>/` in a clean checkout
 of the same commit. Keep signing keys off build runners. Explicitly select an
 independently approved **primary** OpenPGP fingerprint, not a short ID, email,
 or an assumed historical signer. The signing key can use a signing subkey.
@@ -43,7 +60,7 @@ or an assumed historical signer. The signing key can use a signing subkey.
 ```sh
 export NATIVE_SIGNER='<approved full primary fingerprint>'
 # Repeat for each reviewed binary, changing the filename.
-make sign-native NATIVE_BINARY=out/native/caution-linux-arm64
+make sign-native NATIVE_BINARY="out/release/$(git rev-parse HEAD)/caution-linux-arm64"
 make quick-installer
 ```
 
@@ -54,7 +71,7 @@ two spaces, full Git commit, LF. Verify the build provenance independently:
 matching a checksum does not prove which source produced the executable.
 
 `quick-installer` embeds the exported public key, its fingerprint and the
-commit in `out/native/install.sh`. Review that file, including the download
+commit in `out/release/<full-commit>/install.sh`. Review that file, including the download
 origin. The installer uses an isolated GPG home, checks the signed manifest,
 then compares the downloaded binary's hash, platform name and commit against
 it. It replaces the destination by rename on the same filesystem. It does not

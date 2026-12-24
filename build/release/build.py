@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Caution SEZC
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 
-"""Build an inspected native release, separate from the StageX release assets."""
+"""Build one quick-install artifact from an immutable Git archive."""
 
+import argparse
 import os
 from pathlib import Path
 import platform
@@ -15,11 +16,11 @@ import sys
 import tarfile
 import tempfile
 
-import build_host
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "utils"))
 import release
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = release.ROOT
 
 
 def native_target(system, machine):
@@ -90,10 +91,10 @@ def validate_executable(path, system, machine):
         raise ValueError("Mach-O executable does not declare a valid macOS platform")
 
 
-def output_paths(filename):
-    directory = ROOT / "out" / "native"
+def output_paths(filename, ref):
+    directory = ROOT / "out/release" / ref
     # Do not follow an output directory redirected into a StageX bundle.
-    for parent in (directory.parent, directory):
+    for parent in (directory.parent.parent, directory.parent, directory):
         if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
             raise ValueError(f"Native output must be a real directory: {parent}")
     binary = directory / filename
@@ -104,34 +105,47 @@ def output_paths(filename):
     return binary, manifest
 
 
-def build_native():
+TARGETS = {
+    "linux-amd64": ("Linux", "x86_64"), "linux-arm64": ("Linux", "arm64"),
+    "macos-amd64": ("Darwin", "x86_64"), "macos-arm64": ("Darwin", "arm64"),
+}
+
+
+def compile_target(target, source, work, ref):
+    if target.startswith("linux-"):
+        recipe = "stagex" if target == "linux-amd64" else "nix"
+        export = work / "export"
+        release.run([*release.tool("DOCKER", "docker"), "buildx", "build", "--platform",
+                     target.replace("-", "/"), "--target", "export", "--provenance=false",
+                     "--build-arg", f"CAUTION_CLI_GIT_SHA={ref}", "--output",
+                     f"type=local,dest={export}", "-f", str(source / f"build/{recipe}/Containerfile"),
+                     str(source)])
+        return export / "caution"
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise ValueError("Both macOS builds require an Apple Silicon Mac with Nix and Xcode tools")
+    _, triple = native_target(*TARGETS[target])
+    release.run(["nix", "--extra-experimental-features", "nix-command flakes", "develop",
+                 "--no-update-lock-file", "path:./build/nix", "--command", "bash",
+                 "build/nix/macos.sh", triple, ref], cwd=source)
+    return source / "target" / triple / "release/caution"
+
+
+def build_target(target):
     ref = release.check_release()
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref):
         raise ValueError("HEAD must be a full commit hash")
-    system, machine = platform.system(), platform.machine()
-    filename, target = native_target(system, machine)
-    binary, manifest = output_paths(filename)
-    cargo = release.tool("CARGO", "cargo")
-    env = build_host.native_environment(system, os.environ, cargo)
-    env.update(CAUTION_CLI_GIT_SHA=ref, SOURCE_DATE_EPOCH="1")
-    # A fresh target directory and explicit target defeat stale release outputs,
-    # CARGO_BUILD_TARGET and Cargo configuration pointing at another platform.
-    with tempfile.TemporaryDirectory(prefix="caution-native-source-") as temporary:
+    system, machine = TARGETS[target]
+    filename, _ = native_target(system, machine)
+    binary, manifest = output_paths(filename, ref)
+    with tempfile.TemporaryDirectory(prefix="caution-release-source-") as temporary:
         work = Path(temporary)
         source = release.extract_source(release.archive_source(ref), work)
-        target_dir = work / "target"
-        env["CARGO_TARGET_DIR"] = str(target_dir)
-        args = [*cargo, "build", "--locked", "--release", "--bin", "caution",
-                "--target", target, "--target-dir", str(target_dir)]
-        if env.get("FEATURES"):
-            args += ["--features", env["FEATURES"]]
-        subprocess.run(args, cwd=source, env=env, check=True)
-        product = target_dir / target / "release" / "caution"
+        product = compile_target(target, source, work, ref)
         validate_executable(product, system, machine)
         # Catch checkout/identity changes during a long build before publication.
         if release.check_release() != ref:
             raise ValueError("HEAD changed during native build")
-        output_paths(filename)
+        output_paths(filename, ref)
         binary.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".caution-native-", dir=binary.parent) as staging:
             staged_binary = Path(staging) / filename
@@ -155,7 +169,9 @@ def build_native():
 
 def main():
     os.chdir(ROOT)
-    build_native()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=TARGETS)
+    build_target(parser.parse_args().target)
 
 
 if __name__ == "__main__":

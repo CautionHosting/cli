@@ -68,9 +68,10 @@ StageX-based build pipeline on Linux/x86_64:
 make install-cli-stagex
 ```
 
-This build is statically linked with musl. The Locksmith shard-sending flow,
-`caution secret send-shard`, can fail when the PC/SC stack tries to load
-`libpcsclite_real.so.1`, with an error like `Dynamic loading not supported`.
+This build links musl and the PC/SC client statically rather than loading a
+PC/SC shared library at runtime. Smartcard operations such as `caution secret
+send-shard` still need a running host `pcscd`, reader drivers and a card.
+The build checks the client without a daemon, not a complete hardware flow.
 
 ### From Source
 
@@ -105,6 +106,8 @@ make build                   # Host release build
 make test                    # CLI and both local support crates
 make lint                    # Clippy, all targets, warnings denied
 make build-stagex            # Explicit pinned Linux/x86_64 musl build
+make build-linux             # StageX amd64 and Nix ARM64 via Docker Buildx
+make build-macos             # Both macOS targets on Apple Silicon (Nix + Xcode)
 ```
 
 The root package intentionally has no `[workspace]` table or inherited dependencies,
@@ -615,11 +618,11 @@ verification covers the signed metadata only, not the binary.
 ### Zero Trust
 
 For high-risk use, review the source and build inputs yourself, including the
-[Containerfile](Containerfile) and Makefile. Independently rebuild the exact
+[StageX Containerfile](build/stagex/Containerfile) and Makefile. Independently rebuild the exact
 source commit and compare the executable hash with the release artifact. Repeat
 on a separately operated host before claiming independent reproducibility. Review
 and sign the verified release metadata if you wish to provide evidence for others.
-The static PC/SC limitation described above still applies.
+Smartcard use still requires the host service and hardware described above.
 
 To reproduce a signed release, first make its full `GIT_REF` commit available in
 the local repository, review that commit and the release metadata, then run on a
