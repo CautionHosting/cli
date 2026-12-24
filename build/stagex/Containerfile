@@ -93,12 +93,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 ARG CAUTION_CLI_GIT_SHA
 ENV CAUTION_CLI_GIT_SHA=${CAUTION_CLI_GIT_SHA}
 
+# Bound Cargo fan-out on high-core builders with the Docker default file descriptor limit.
 # Do not mount a persistent target cache: Cargo does not fingerprint the native
 # PC/SC archive, so cached pcsc-sys objects can retain the old dlopen shim.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --network=none \
     test -n "$CAUTION_CLI_GIT_SHA" && \
-    cargo build --release --frozen \
+    cargo build --jobs 16 --release --frozen \
       -p cli \
       --target ${TARGET_ARCH} \
       && install -D -m 0755 /build/target/${TARGET_ARCH}/release/caution /usr/local/bin/caution \

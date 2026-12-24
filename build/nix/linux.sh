@@ -7,7 +7,7 @@ export RUSTFLAGS='--remap-path-prefix=/build=. -C strip=symbols'
 export OPENSSL_STATIC=1
 export OPENSSL_LIB_DIR="$CAUTION_OPENSSL_STATIC/lib"
 export OPENSSL_INCLUDE_DIR="$CAUTION_OPENSSL_DEV/include"
-cargo build --frozen --release --target aarch64-unknown-linux-gnu --bin caution
+cargo build --jobs 16 --frozen --release --target aarch64-unknown-linux-gnu --bin caution
 install -m755 target/aarch64-unknown-linux-gnu/release/caution /caution
 # Distribute a glibc executable, not a Nix closure. Check every loader dependency.
 patchelf --set-interpreter /lib/ld-linux-aarch64.so.1 --remove-rpath /caution
