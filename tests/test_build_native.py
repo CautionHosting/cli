@@ -219,14 +219,14 @@ class NativeBuildTests(unittest.TestCase):
         for name in ("libclang.so", "libclang.dylib"):
             (self.libclang / name).write_bytes(b"fixture, never loaded")
         self.archive = self.root / "reviewed.tar"
-        compressed = io.BytesIO()
-        with tarfile.open(fileobj=compressed, mode="w") as archive:
+        archive_bytes = io.BytesIO()
+        with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
             for name, data in {"Cargo.lock": b"locked fixture\n",
                                "Cargo.toml": b'[package]\nname = "cli"\nversion = "0.2.7"\n'}.items():
                 member = tarfile.TarInfo("caution-cli/" + name)
                 member.size = len(data)
                 archive.addfile(member, io.BytesIO(data))
-        self.archive.write_bytes(compressed.getvalue())
+        self.archive.write_bytes(archive_bytes.getvalue())
         self.executable = self.root / "compiled product"
         self.executable.write_bytes(elf())
         self.executable.chmod(0o755)
@@ -285,6 +285,40 @@ class NativeBuildTests(unittest.TestCase):
                 self.assertNotEqual(Path(call["cwd"]), self.repo)
                 self.assertFalse(Path(call["env"]["CARGO_TARGET_DIR"]).exists())
         self.assertFalse((self.repo / "out/caution-linux-x86_64").exists())
+
+    def test_plain_script_entrypoint_detects_real_native_host(self):
+        system, machine = native.platform.system(), native.platform.machine()
+        filename, _ = native.native_target(system, machine)
+        arm = filename.endswith("-arm64")
+        self.executable.write_bytes(elf(arm) if system == "Linux" else macho(arm))
+        result = subprocess.run([sys.executable, "-B", str(self.repo / "utils/build_native.py")],
+                                cwd=self.root, env=self.env, capture_output=True, text=True,
+                                check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.binary(filename).is_file())
+
+    def test_full_sha256_git_commit_is_preserved_in_manifest(self):
+        ref = "c" * 64
+        self.command(FIXTURE_REF=ref)
+        self.assertTrue(self.binary().with_name(self.binary().name + ".manifest").read_bytes()
+                        .endswith(f"  {ref}\n".encode("ascii")))
+
+    def test_invalid_source_archive_publishes_nothing(self):
+        self.archive.write_bytes(b"not a tar archive")
+        self.command(False)
+        self.assertFalse(self.calls("cargo"))
+        self.assert_no_artifacts()
+
+    def test_unsafe_source_archive_publishes_nothing(self):
+        with tarfile.open(self.archive, mode="w") as archive:
+            member = tarfile.TarInfo("caution-cli/../../escape")
+            member.size = 1
+            archive.addfile(member, io.BytesIO(b"x"))
+        result = self.command(False)
+        self.assertIn("Unsupported or unsafe source archive member", result.stderr)
+        self.assertFalse(self.calls("cargo"))
+        self.assertFalse((self.root / "escape").exists())
+        self.assert_no_artifacts()
 
     def test_stale_and_cross_target_settings_cannot_supply_build_product(self):
         stale = self.repo / "old target/release/caution"
