@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Caution SEZC
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 
-use super::{encrypt_env_file, openpgp};
+use super::{encrypt_env_file, openpgp, write_secret_file_atomically};
 use openpgp::cert::prelude::*;
 use openpgp::parse::Parse;
 use openpgp::parse::stream::{
@@ -10,6 +10,77 @@ use openpgp::parse::stream::{
 use openpgp::policy::StandardPolicy;
 use openpgp::serialize::SerializeInto;
 use std::io::Read;
+
+#[test]
+fn ciphertext_replacement_leaves_existing_readers_on_complete_old_file() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("SECRET.asc");
+    std::fs::write(&path, "old ciphertext").unwrap();
+    let mut old_reader = std::fs::File::open(&path).unwrap();
+
+    write_secret_file_atomically(&path, "complete new ciphertext").unwrap();
+
+    let mut old_content = String::new();
+    old_reader.read_to_string(&mut old_content).unwrap();
+    assert_eq!(old_content, "old ciphertext");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "complete new ciphertext"
+    );
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn ciphertext_persist_failure_preserves_destination_and_cleans_temporary_file() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("SECRET.asc");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("existing"), "untouched").unwrap();
+
+    let error = write_secret_file_atomically(&path, "new ciphertext").unwrap_err();
+
+    assert!(matches!(
+        error,
+        super::WriteSecretFileAtomicallyError::Rename { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(path.join("existing")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ciphertext_write_does_not_follow_stale_temp_or_destination_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("SECRET.asc");
+    let victim = work.path().join("unrelated");
+    let stale = work
+        .path()
+        .join(format!(".SECRET.asc.tmp.{}", std::process::id()));
+    std::fs::write(&victim, "untouched").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&victim, &stale).unwrap();
+    symlink(&victim, &path).unwrap();
+
+    write_secret_file_atomically(&path, "complete ciphertext").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(std::fs::read_link(&stale).unwrap(), victim);
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "complete ciphertext"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 3);
+}
 
 struct Recipient(openpgp::crypto::KeyPair);
 
