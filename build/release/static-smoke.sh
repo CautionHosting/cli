@@ -18,9 +18,22 @@ fi
 export GNUPGHOME="$HOME/keys"
 mkdir -m 700 "$GNUPGHOME"
 trap 'gpgconf --kill gpg-agent || true' EXIT
-cli() { timeout 60 "$binary" --url http://127.0.0.1:9 secret "$@" </dev/null; }
+# Keep the harness private without masking overly broad CLI output modes.
+umask 077
+cli() (
+    umask 022
+    timeout 60 "$binary" --url http://127.0.0.1:9 secret "$@" </dev/null
+)
+check_private() {
+    local mode
+    mode=$(stat -c %a "$1")
+    if [[ $mode != 600 ]]; then
+        echo "Expected mode 0600 for $1, got $mode" >&2
+        exit 1
+    fi
+}
 cli keygen --name 'Release smoke test' --email test@example.invalid --shoot-self-in-foot holder.asc
-[[ $(stat -c %a holder.private.asc) == 600 ]]
+check_private holder.private.asc
 gpg --no-options --batch --import holder.private.asc
 python3 -I - "$fixture" <<'PY'
 import json
@@ -32,5 +45,13 @@ Path('bundle.json').write_text(json.dumps(bundle))
 PY
 printf 'CHECK=disposable-value\n' > fixture.env
 cli encrypt --allow-legacy --bundle bundle.json --env-file fixture.env --secrets-dir encrypted
+check_private encrypted/CHECK.asc
+gpg --no-options --batch --output initial --decrypt encrypted/CHECK.asc
+printf disposable-value | cmp - initial
+# Re-encrypt a selected key over a file with the old, broader permissions.
+chmod 0644 encrypted/CHECK.asc
+printf 'CHECK=replacement-value\n' > fixture.env
+cli encrypt CHECK --allow-legacy --bundle bundle.json --env-file fixture.env --secrets-dir encrypted
+check_private encrypted/CHECK.asc
 gpg --no-options --batch --output actual --decrypt encrypted/CHECK.asc
-printf disposable-value | cmp - actual
+printf replacement-value | cmp - actual
